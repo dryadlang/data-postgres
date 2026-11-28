@@ -6,7 +6,7 @@ It is written in pure Dryad: the wire protocol, SCRAM-SHA-256 authentication
 with no native library.
 
 ```dryad
-import { PgDriver } from "@dryad/data-postgres";     // importing it registers "postgres"
+import "@dryad/data-postgres";                      // loading it registers "postgres"
 import { Data_Open, Data_Execute, Data_Query } from "@std/data";
 
 let opened = Data_Open("postgres://app@localhost:5432/shop");
