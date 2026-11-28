@@ -207,6 +207,20 @@ function test_errors_and_disposal() {
     ]);
 }
 
+// Either refusal is right for sslmode=require against a server without SSL,
+// depending on whether this Dryad build has TLS. Returns the message the
+// check should expect, so a failure shows what was actually returned.
+function _expectedNoSsl(actual) {
+    let accepted = [
+        "The PostgreSQL server does not accept SSL connections (sslmode=require)",
+        "sslmode=require needs a Dryad build with TLS support"
+    ];
+    if (actual == accepted[1]) {
+        return accepted[1];
+    }
+    return accepted[0];
+}
+
 function test_connection_errors() {
     let wrongDb = Data_Open(url() + "_nope");
     let wrongPassword = Data_Open(_withPassword(url(), "wrong"));
@@ -216,7 +230,7 @@ function test_connection_errors() {
         ["unknown database", wrongDb[1], "database \"dryad_test_nope\" does not exist (SQLSTATE 3D000)"],
         ["wrong password", wrongPassword[1], "password authentication failed for user \"dryad\" (SQLSTATE 28P01)"],
         ["no server", __string_starts_with(noServer[1], "Cannot connect to PostgreSQL at 127.0.0.1:1"), true],
-        ["server without SSL", noSsl[1] == "The PostgreSQL server does not accept SSL connections (sslmode=require)" || noSsl[1] == "sslmode=require needs a Dryad build with TLS support", true]
+        ["server without SSL", noSsl[1], _expectedNoSsl(noSsl[1])]
     ]);
 }
 
