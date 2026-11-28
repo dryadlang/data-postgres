@@ -79,8 +79,8 @@ checked).
 
 SCRAM derives a key with PBKDF2 at the server's iteration count (4096 by
 default). In Dryad's interpreter that takes about 6 seconds, once per process for
-each password and salt: the derived key is cached in memory, so later connections
-authenticate immediately. To make the first connection faster on a development
+each password and salt: the derived keys are cached in memory, so later
+connections only compute the two signatures (about 15 ms per connection). To make the first connection faster on a development
 server, lower `scram_iterations` (PostgreSQL 16+) before setting the password.
 
 ## Values
@@ -143,10 +143,15 @@ See `.github/workflows/ci.yml` for how CI generates one.
 `tests/unit_test.dryad` checks the crypto against published vectors (SHA-256
 from FIPS 180-4, SCRAM from RFC 7677) and against Python's `hashlib`/`hmac` (HMAC,
 PBKDF2), plus float encoding, placeholder rewriting, URL parsing, sslmode mapping and
-protocol framing. `tests/server_test.dryad` runs `DataConformance_Run`
+protocol framing, the authenticator's steps and message encoding. `tests/server_test.dryad` runs `DataConformance_Run`
 and checks types, parameters, transactions, errors and connection failures against
 a real server. `tests/ssl_test.dryad` checks each `sslmode` against a server with
 SSL on. CI runs all of them against PostgreSQL 14 and 17.
+
+`scripts/bench.sh --micro` times the hot paths without a server (placeholder
+rewriting, parameter encoding, message building, row decoding);
+`scripts/bench.sh` with `PGTEST_URL` set times connections, queries, inserts
+and reading 20000 rows against a real server.
 
 | Module | Contents |
 |--------|----------|

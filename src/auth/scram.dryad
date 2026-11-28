@@ -6,25 +6,35 @@
 // exact for ASCII passwords.
 //
 // Deriving the salted password costs `iterations` HMAC pairs (4096 by
-// default, about 6 s in the interpreter). The result is cached per process by
-// (password, salt, iterations), so only the first connection pays it.
+// default, about 6 s in the interpreter). The keys derived from it are cached
+// per process by (password, salt, iterations), so only the first connection
+// pays for them; later ones compute just the two signatures.
 
 import { PgSha256 } from "../crypto/sha256";
-import { PgHmacSha256, PgXorBytes, PgPbkdf2Sha256 } from "../crypto/hmac";
+import { PgHmacSha256, PgXorBytes, PgPbkdf2Sha256, _PgHmacKey } from "../crypto/hmac";
 import { PgBase64Encode, PgBase64Decode } from "../crypto/base64";
 import { Text_ParseInt } from "@std/text";
 
 let _PgScram_Cache = __runtime_create_object();
 
-function _PgScram_SaltedPassword(password, salt, iterations) {
-    let key = PgBase64Encode(password) + ":" + PgBase64Encode(salt) + ":" + __int_to_string(iterations);
-    let cached = __runtime_object_get(_PgScram_Cache, key);
-    if (cached != null) {
-        return cached;
+// What one (password, salt, iterations) gives: ClientKey, and StoredKey and
+// ServerKey prepared as HMAC keys.
+class _PgScramKeys {
+    constructor(salted) {
+        this.clientKey = PgHmacSha256(salted, "Client Key");
+        this.storedKey = new _PgHmacKey(PgSha256(this.clientKey));
+        this.serverKey = new _PgHmacKey(PgHmacSha256(salted, "Server Key"));
     }
-    let salted = PgPbkdf2Sha256(password, salt, iterations);
-    __runtime_object_set(_PgScram_Cache, key, salted);
-    return salted;
+}
+
+function _PgScram_Keys(password, salt, iterations) {
+    let id = PgBase64Encode(password) + ":" + PgBase64Encode(salt) + ":" + __int_to_string(iterations);
+    let keys = __runtime_object_get(_PgScram_Cache, id);
+    if (keys == null) {
+        keys = new _PgScramKeys(PgPbkdf2Sha256(password, salt, iterations));
+        __runtime_object_set(_PgScram_Cache, id, keys);
+    }
+    return keys;
 }
 
 // `count` random bytes from the operating system, or null.
@@ -110,13 +120,9 @@ class PgScramClient {
         }
         let withoutProof = "c=biws,r=" + nonce;
         let authMessage = this._firstBare + "," + serverFirst + "," + withoutProof;
-        let salted = _PgScram_SaltedPassword(this._password, salt[0], iterations[0]);
-        let clientKey = PgHmacSha256(salted, "Client Key");
-        let storedKey = PgSha256(clientKey);
-        let clientSignature = PgHmacSha256(storedKey, authMessage);
-        let proof = PgXorBytes(clientKey, clientSignature);
-        let serverKey = PgHmacSha256(salted, "Server Key");
-        this._serverSignature = PgBase64Encode(PgHmacSha256(serverKey, authMessage));
+        let keys = _PgScram_Keys(this._password, salt[0], iterations[0]);
+        let proof = PgXorBytes(keys.clientKey, keys.storedKey.sign(authMessage));
+        this._serverSignature = PgBase64Encode(keys.serverKey.sign(authMessage));
         return [withoutProof + ",p=" + PgBase64Encode(proof), null];
     }
 

@@ -6,16 +6,13 @@
 
 import { PgWire_Message, PgWire_Int32, PgWire_Int16, PgWire_CString } from "./wire";
 import { PgType_Decoder, PgType_ResultFormat } from "./types";
-import { Text_Join } from "@std/text";
 
 let _PgMessage_ProtocolVersion = 196608;
 let _PgMessage_SslRequestCode = 80877103;
 let _PgMessage_Sync = PgWire_Message("S", "");
 let _PgMessage_NoName = PgWire_CString("");
-
-function _PgMessage_Join(parts) {
-    return Text_Join(parts, "")[0];
-}
+// A NULL parameter value: length -1.
+let _PgMessage_Null = PgWire_Int32(0 - 1);
 
 // ---------------------------------------------------------------------------
 // Frontend
@@ -59,13 +56,13 @@ function PgMessage_Terminate() {
 // `parameters` are PgParameters, whose OIDs become the parameter types.
 function PgMessage_Prepare(sql, parameters) {
     let count = __runtime_array_length(parameters);
-    let parts = [_PgMessage_NoName, PgWire_CString(sql), PgWire_Int16(count)];
+    let types = "";
     let i = 0;
     while (i < count) {
-        __runtime_array_push(parts, PgWire_Int32(parameters[i].oid));
+        types = types + PgWire_Int32(parameters[i].oid);
         i = i + 1;
     }
-    return PgWire_Message("P", _PgMessage_Join(parts))
+    return PgWire_Message("P", _PgMessage_NoName + PgWire_CString(sql) + PgWire_Int16(count) + types)
         + PgWire_Message("D", "S" + _PgMessage_NoName)
         + _PgMessage_Sync;
 }
@@ -74,28 +71,27 @@ function PgMessage_Prepare(sql, parameters) {
 // the column `types` (OIDs) in the format each type prefers.
 function PgMessage_Execute(parameters, types) {
     let count = __runtime_array_length(parameters);
-    let formats = [PgWire_Int16(count)];
-    let values = [PgWire_Int16(count)];
+    let formats = PgWire_Int16(count);
+    let values = formats;
     let i = 0;
     while (i < count) {
         let parameter = parameters[i];
-        __runtime_array_push(formats, PgWire_Int16(parameter.format));
+        formats = formats + PgWire_Int16(parameter.format);
         if (parameter.bytes == null) {
-            __runtime_array_push(values, PgWire_Int32(0 - 1));
+            values = values + _PgMessage_Null;
         } else {
-            __runtime_array_push(values, PgWire_Int32(__string_length(parameter.bytes)));
-            __runtime_array_push(values, parameter.bytes);
+            values = values + PgWire_Int32(__string_length(parameter.bytes)) + parameter.bytes;
         }
         i = i + 1;
     }
     let columns = __runtime_array_length(types);
-    let results = [PgWire_Int16(columns)];
+    let results = PgWire_Int16(columns);
     i = 0;
     while (i < columns) {
-        __runtime_array_push(results, PgWire_Int16(PgType_ResultFormat(types[i])));
+        results = results + PgWire_Int16(PgType_ResultFormat(types[i]));
         i = i + 1;
     }
-    let bind = _PgMessage_NoName + _PgMessage_NoName + _PgMessage_Join(formats) + _PgMessage_Join(values) + _PgMessage_Join(results);
+    let bind = _PgMessage_NoName + _PgMessage_NoName + formats + values + results;
     return PgWire_Message("B", bind)
         + PgWire_Message("E", _PgMessage_NoName + PgWire_Int32(0))
         + _PgMessage_Sync;

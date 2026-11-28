@@ -1,0 +1,75 @@
+// Per-call cost of the provider's hot paths, without a server. Not a test:
+// it prints timings. Run with scripts/bench.sh --micro.
+
+import { _PgSql_Rewrite } from "../src/sql";
+import { PgType_Encode, PgType_Decoder } from "../src/protocol/types";
+import { PgWire_Int32, PgWire_Int16, PgWire_CString, _PgReader } from "../src/protocol/wire";
+import { PgMessage_Prepare, PgMessage_Execute, PgMessage_ReadRow } from "../src/protocol/messages";
+
+function nowUs() {
+    return __float_to_int(__clock_gettime() * 1000000.0);
+}
+
+function report(label, count, started) {
+    print(label + ": " + __int_to_string((nowUs() - started) / count) + " us");
+}
+
+let n = 2000;
+let i = 0;
+let t = 0;
+
+t = nowUs();
+i = 0;
+while (i < n) {
+    _PgSql_Rewrite("INSERT INTO items VALUES (?, ?, ?, ?)");
+    i = i + 1;
+}
+report("rewrite 4 placeholders", n, t);
+
+t = nowUs();
+i = 0;
+while (i < n) {
+    PgType_Encode(42, 1);
+    PgType_Encode("item", 2);
+    PgType_Encode(1.5, 3);
+    PgType_Encode(true, 4);
+    i = i + 1;
+}
+report("encode 4 parameters", n, t);
+
+let parameters = [PgType_Encode(42, 1)[0], PgType_Encode("item", 2)[0], PgType_Encode(1.5, 3)[0], PgType_Encode(true, 4)[0]];
+t = nowUs();
+i = 0;
+while (i < n) {
+    PgMessage_Prepare("INSERT INTO items VALUES ($1, $2, $3, $4)", parameters);
+    PgMessage_Execute(parameters, []);
+    i = i + 1;
+}
+report("build Prepare + Execute", n, t);
+
+t = nowUs();
+i = 0;
+while (i < n) {
+    PgWire_Int32(i);
+    i = i + 1;
+}
+report("PgWire_Int32", n, t);
+
+// One DataRow: int4 12345, text 'name 12345', float8 0.5, bool t.
+let rowBytes = PgWire_Int16(4)
+    + PgWire_Int32(5) + "12345"
+    + PgWire_Int32(10) + "name 12345"
+    + PgWire_Int32(8) + PgWire_Int32(1071644672) + PgWire_Int32(0)
+    + PgWire_Int32(1) + "t";
+let size = __string_length(rowBytes);
+let handle = __alloc_bytes(size + 1);
+__string_to_bytes(rowBytes, handle, 0);
+let decoders = [PgType_Decoder(23), PgType_Decoder(25), PgType_Decoder(701), PgType_Decoder(16)];
+t = nowUs();
+i = 0;
+while (i < n) {
+    PgMessage_ReadRow(new _PgReader(handle, 0, size), decoders);
+    i = i + 1;
+}
+report("decode a 4-column row", n, t);
+__free_bytes(handle);

@@ -47,9 +47,30 @@ function _PgFloat_Scale(value, n) {
     return value;
 }
 
+// 2^k for k = -1074..971, the exponents that decoding needs: a value is then
+// one multiplication, mantissa * 2^k. Built by doubling, which is exact.
+let _PgFloat_MinExponent = 0 - 1074;
+
+function _PgFloat_PowerTable() {
+    let table = [];
+    let p = _PgFloat_Scale(1.0, _PgFloat_MinExponent);
+    let k = _PgFloat_MinExponent;
+    while (k <= 971) {
+        __runtime_array_push(table, p);
+        p = p * 2.0;
+        k = k + 1;
+    }
+    return table;
+}
+
+let _PgFloat_Pow2 = _PgFloat_PowerTable();
+
 // [m, e] with a = m * 2^e and 1 <= m < 2, for a finite a > 0. Ten steps
 // at most (two more for subnormals), instead of one halving per exponent.
 function _PgFloat_Normalize(a) {
+    if (a >= 1.0 && a < 2.0) {
+        return [a, 0];
+    }
     let e = 0;
     let k = 9;
     while (k >= 0) {
@@ -121,9 +142,9 @@ function _PgFloat_FromFields(negative, exponent, mantissa, maxExponent, mantissa
         }
         value = _PgFloat_Inf;
     } else if (exponent == 0) {
-        value = _PgFloat_Scale(__int_to_float(mantissa), 1 - bias - mantissaBits);
+        value = __int_to_float(mantissa) * _PgFloat_Pow2[1 - bias - mantissaBits - _PgFloat_MinExponent];
     } else {
-        value = _PgFloat_Scale(__int_to_float(mantissa + (1 << mantissaBits)), exponent - bias - mantissaBits);
+        value = __int_to_float(mantissa + (1 << mantissaBits)) * _PgFloat_Pow2[exponent - bias - mantissaBits - _PgFloat_MinExponent];
     }
     if (negative) {
         return 0.0 - value;

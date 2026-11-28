@@ -1,0 +1,70 @@
+// Throughput of the provider against a live server. Not a test: it prints
+// timings. Run with scripts/bench.sh (needs PGTEST_URL and PGPASSWORD).
+//
+// The first connection pays the SCRAM key derivation, which is cached per
+// process, so it is timed on its own.
+
+import { PgDriver } from "../src/postgres";
+import { Data_Open, Data_Execute, Data_Query } from "@std/data";
+
+function nowMs() {
+    return __float_to_int(__clock_gettime() * 1000.0);
+}
+
+function report(label, count, started) {
+    let ms = nowMs() - started;
+    let line = label + ": " + __int_to_string(ms) + " ms";
+    if (count > 0) {
+        line = line + " (" + __int_to_string((ms * 1000) / count) + " us each)";
+    }
+    print(line);
+}
+
+function check(result) {
+    if (result[1] != null) {
+        print("error: " + result[1]);
+        __exit(1);
+    }
+    return result[0];
+}
+
+let url = __getenv("PGTEST_URL");
+
+let t = nowMs();
+check(Data_Open(url)).dispose();
+report("first connect (SCRAM key derivation)", 0, t);
+
+t = nowMs();
+let i = 0;
+while (i < 20) {
+    check(Data_Open(url)).dispose();
+    i = i + 1;
+}
+report("connect + close", 20, t);
+
+let db = check(Data_Open(url));
+
+t = nowMs();
+i = 0;
+while (i < 300) {
+    check(Data_Query(db, "SELECT ?::int + 1", [i]));
+    i = i + 1;
+}
+report("query one row, one parameter", 300, t);
+
+check(Data_Execute(db, "DROP TABLE IF EXISTS dryad_bench", []));
+check(Data_Execute(db, "CREATE TABLE dryad_bench (id int, name text, price float8, ok bool)", []));
+t = nowMs();
+i = 0;
+while (i < 300) {
+    check(Data_Execute(db, "INSERT INTO dryad_bench VALUES (?, ?, ?, ?)", [i, "item", 1.5, true]));
+    i = i + 1;
+}
+report("insert with 4 parameters", 300, t);
+
+t = nowMs();
+let rows = check(Data_Query(db, "SELECT g, 'name ' || g, g * 0.5, g % 2 = 0 FROM generate_series(1, 20000) g", []));
+report("read 20000 rows x 4 columns", 20000, t);
+
+check(Data_Execute(db, "DROP TABLE dryad_bench", []));
+db.dispose();

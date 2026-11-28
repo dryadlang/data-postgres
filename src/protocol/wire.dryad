@@ -5,41 +5,47 @@
 // buffer, and readMessage() returns one complete message at a time as a
 // _PgReader over that buffer (valid until the next readMessage()).
 
-import { Buffer_New, Buffer_FromPtr, Buffer_Dispose, Buffer_GetActualHandle } from "@std/buffers/buffer";
+import { Buffer_FromPtr } from "@std/buffers/buffer";
 import { NetworkException } from "@std/core/exceptions";
 
 // ---------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------
 
-function _PgWire_Bytes(values) {
-    let n = __runtime_array_length(values);
-    let h = __alloc_bytes(n + 1);
-    let i = 0;
-    while (i < n) {
-        __buffer_set(h, i, values[i] & 255);
-        i = i + 1;
+// The 256 one-byte strings, built once: encoding an integer is then a few
+// concatenations, with no buffer to allocate and free.
+function _PgWire_ByteTable() {
+    let h = __alloc_bytes(256);
+    let table = [];
+    let b = 0;
+    while (b < 256) {
+        __buffer_set(h, b, b);
+        __runtime_array_push(table, __bytes_to_string(h, b, 1));
+        b = b + 1;
     }
-    let text = __bytes_to_string(h, 0, n);
     __free_bytes(h);
-    return text;
+    return table;
 }
 
+let _PgWire_B = _PgWire_ByteTable();
+let _PgWire_Nul = _PgWire_B[0];
+
 function PgWire_Int32(n) {
-    return _PgWire_Bytes([n >> 24, n >> 16, n >> 8, n]);
+    let B = _PgWire_B;
+    return B[(n >> 24) & 255] + B[(n >> 16) & 255] + B[(n >> 8) & 255] + B[n & 255];
 }
 
 function PgWire_Int16(n) {
-    return _PgWire_Bytes([n >> 8, n]);
+    return _PgWire_B[(n >> 8) & 255] + _PgWire_B[n & 255];
 }
 
 function PgWire_Byte(n) {
-    return _PgWire_Bytes([n]);
+    return _PgWire_B[n & 255];
 }
 
 // A NUL-terminated string.
 function PgWire_CString(text) {
-    return text + _PgWire_Bytes([0]);
+    return text + _PgWire_Nul;
 }
 
 // A message: type byte (a one-character string, or "" for the startup
@@ -104,6 +110,35 @@ class _PgReader {
         return text;
     }
 
+    // A decimal integer of up to 18 digits (optional minus sign) spanning the
+    // next `length` bytes, consumed. Returns null, consuming nothing, when
+    // the bytes are not such a number; longer numbers need Text_ParseInt.
+    decimal(length) {
+        let p = this.pos;
+        let end = p + length;
+        let negative = length > 0 && __buffer_get(this._h, p) == 45;
+        if (negative) {
+            p = p + 1;
+        }
+        if (p == end || end - p > 18) {
+            return null;
+        }
+        let value = 0;
+        while (p < end) {
+            let d = __buffer_get(this._h, p) - 48;
+            if (d < 0 || d > 9) {
+                return null;
+            }
+            value = value * 10 + d;
+            p = p + 1;
+        }
+        this.pos = end;
+        if (negative) {
+            return 0 - value;
+        }
+        return value;
+    }
+
     // A NUL-terminated string (without the NUL).
     cstring() {
         let start = this.pos;
@@ -132,10 +167,11 @@ class PgWire {
         this.stream = stream;
         this._capacity = 65536;
         this._inbox = __alloc_bytes(this._capacity);
+        // The inbox as a Buffer, so the stream reads straight into it.
+        this._view = Buffer_FromPtr(this._inbox, this._capacity, false);
         this._start = 0;
         this._end = 0;
-        this._chunk = Buffer_New(_PgWire_Chunk);
-        this._message = null;
+        this._reader = new _PgReader(this._inbox, 0, 0);
     }
 
     // Writes a byte string. Returns null or an error.
@@ -155,7 +191,8 @@ class PgWire {
         return null;
     }
 
-    // Makes room for `extra` more bytes after _end.
+    // Makes room for `extra` more bytes after _end: moves the unread bytes
+    // to the front, and grows the inbox when that is not enough.
     _reserve(extra) {
         if (this._end + extra <= this._capacity) {
             return null;
@@ -165,29 +202,32 @@ class PgWire {
         while (used + extra > capacity) {
             capacity = capacity * 2;
         }
-        let fresh = __alloc_bytes(capacity);
-        if (used > 0) {
-            __string_to_bytes(__bytes_to_string(this._inbox, this._start, used), fresh, 0);
+        if (capacity == this._capacity) {
+            __memmove(this._inbox, 0, this._inbox, this._start, used);
+        } else {
+            let fresh = __alloc_bytes(capacity);
+            __memmove(fresh, 0, this._inbox, this._start, used);
+            __free_bytes(this._inbox);
+            this._inbox = fresh;
+            this._capacity = capacity;
+            this._view = Buffer_FromPtr(fresh, capacity, false);
         }
-        __free_bytes(this._inbox);
-        this._inbox = fresh;
-        this._capacity = capacity;
         this._start = 0;
         this._end = used;
         return null;
     }
 
-    // Reads more bytes from the stream. Returns null or an error.
+    // Reads more bytes from the stream into the inbox. Returns null or an
+    // error.
     _fill() {
-        let read = this.stream.read(this._chunk, 0, _PgWire_Chunk);
+        this._reserve(_PgWire_Chunk);
+        let read = this.stream.read(this._view, this._end, _PgWire_Chunk);
         if (__runtime_value_kind(read) != "integer" || read < 0) {
             return NetworkException("Lost the connection to the PostgreSQL server (read failed)");
         }
         if (read == 0) {
             return NetworkException("The PostgreSQL server closed the connection");
         }
-        this._reserve(read);
-        __string_to_bytes(__bytes_to_string(Buffer_GetActualHandle(this._chunk), 0, read), this._inbox, this._end);
         this._end = this._end + read;
         return null;
     }
@@ -205,7 +245,8 @@ class PgWire {
         return [b, null];
     }
 
-    // The next message: [type (one-character string), reader, error].
+    // The next message: [type (one-character string), reader, error]. The
+    // reader is shared: it is valid until the next readMessage().
     readMessage() {
         if (this._start == this._end) {
             this._start = 0;
@@ -217,10 +258,11 @@ class PgWire {
                 return ["", null, err];
             }
         }
-        let header = new _PgReader(this._inbox, this._start, 5);
-        let type = header.bytes(1);
-        let length = header.int32();
-        if (length < 4) {
+        let h = this._inbox;
+        let p = this._start;
+        let type = _PgWire_B[__buffer_get(h, p)];
+        let length = (__buffer_get(h, p + 1) << 24) | (__buffer_get(h, p + 2) << 16) | (__buffer_get(h, p + 3) << 8) | __buffer_get(h, p + 4);
+        if (length < 4 || length >= 2147483648) {
             return ["", null, NetworkException("Invalid message length from the PostgreSQL server")];
         }
         while (this._end - this._start < 1 + length) {
@@ -229,8 +271,12 @@ class PgWire {
                 return ["", null, err];
             }
         }
-        let reader = new _PgReader(this._inbox, this._start + 5, length - 4);
-        this._start = this._start + 1 + length;
+        // One reader, reset for each message.
+        let reader = this._reader;
+        reader._h = this._inbox;
+        reader.pos = this._start + 5;
+        reader.end = this._start + 1 + length;
+        this._start = reader.end;
         return [type, reader, null];
     }
 
@@ -238,7 +284,7 @@ class PgWire {
         if (this._inbox != null) {
             __free_bytes(this._inbox);
             this._inbox = null;
-            Buffer_Dispose(this._chunk);
+            this._view = null;
         }
         return null;
     }

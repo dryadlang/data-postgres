@@ -444,3 +444,26 @@ function test_messages() {
         ["execute = bind + execute + sync", execute, expectedBind + PgWire_Message("E", PgWire_CString("") + PgWire_Int32(0)) + PgWire_Message("S", "")]
     ]);
 }
+
+function test_decimal_in_place() {
+    let r = readerOf("12345-42x99-");
+    let first = r.decimal(5);
+    let second = r.decimal(3);
+    let bad = r.decimal(3);
+    let afterBad = r.pos;
+    r.skip(3);
+    let lone = r.decimal(1);
+    let eighteen = readerOf("999999999999999999").decimal(18);
+    let nineteen = readerOf("1234567890123456789").decimal(19);
+    return all([
+        ["digits", first, 12345],
+        ["negative", second, 0 - 42],
+        ["not a number", bad, null],
+        ["nothing consumed on failure", afterBad, 8],
+        ["lone minus", lone, null],
+        ["empty", readerOf("").decimal(0), null],
+        ["18 digits", eighteen, 999999999999999999],
+        ["19 digits left to Text_ParseInt", nineteen, null],
+        ["int8 column still decodes 19 digits", PgType_Decode(20, readerOf("1234567890123456789"), 19), 1234567890123456789]
+    ]);
+}
