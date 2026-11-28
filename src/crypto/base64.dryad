@@ -1,0 +1,113 @@
+// @dryad/data-postgres/crypto/base64.dryad
+// Standard base64 (RFC 4648, with padding) for SCRAM messages. Internal.
+
+let _PgBase64_Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Base64 text of a byte string.
+function PgBase64Encode(data) {
+    let n = __string_length(data);
+    let src = __alloc_bytes(n + 3);
+    __string_to_bytes(data, src, 0);
+    __buffer_set(src, n, 0);
+    __buffer_set(src, n + 1, 0);
+    let alphabet = __alloc_bytes(65);
+    __string_to_bytes(_PgBase64_Alphabet, alphabet, 0);
+    let outLen = ((n + 2) / 3) * 4;
+    let out = __alloc_bytes(outLen + 1);
+    let i = 0;
+    let o = 0;
+    while (i < n) {
+        let v = (__buffer_get(src, i) << 16) | (__buffer_get(src, i + 1) << 8) | __buffer_get(src, i + 2);
+        __buffer_set(out, o, __buffer_get(alphabet, (v >> 18) & 63));
+        __buffer_set(out, o + 1, __buffer_get(alphabet, (v >> 12) & 63));
+        __buffer_set(out, o + 2, __buffer_get(alphabet, (v >> 6) & 63));
+        __buffer_set(out, o + 3, __buffer_get(alphabet, v & 63));
+        i = i + 3;
+        o = o + 4;
+    }
+    if (n % 3 == 1) {
+        __buffer_set(out, outLen - 2, 61);
+        __buffer_set(out, outLen - 1, 61);
+    } else if (n % 3 == 2) {
+        __buffer_set(out, outLen - 1, 61);
+    }
+    let text = __bytes_to_string(out, 0, outLen);
+    __free_bytes(src);
+    __free_bytes(alphabet);
+    __free_bytes(out);
+    return text;
+}
+
+function _PgBase64_Value(c) {
+    if (c >= 65 && c <= 90) {
+        return c - 65;
+    }
+    if (c >= 97 && c <= 122) {
+        return c - 71;
+    }
+    if (c >= 48 && c <= 57) {
+        return c + 4;
+    }
+    if (c == 43) {
+        return 62;
+    }
+    if (c == 47) {
+        return 63;
+    }
+    return 0 - 1;
+}
+
+// Bytes of base64 `text`. Returns [bytes, error].
+function PgBase64Decode(text) {
+    let n = __string_length(text);
+    if (n % 4 != 0) {
+        return ["", "Invalid base64: length is not a multiple of 4"];
+    }
+    let src = __alloc_bytes(n + 1);
+    __string_to_bytes(text, src, 0);
+    let pad = 0;
+    if (n > 0 && __buffer_get(src, n - 1) == 61) {
+        pad = 1;
+        if (__buffer_get(src, n - 2) == 61) {
+            pad = 2;
+        }
+    }
+    let outLen = (n / 4) * 3 - pad;
+    let out = __alloc_bytes(outLen + 3);
+    let i = 0;
+    let o = 0;
+    let err = null;
+    while (i < n && err == null) {
+        let v = 0;
+        let k = 0;
+        while (k < 4) {
+            let c = __buffer_get(src, i + k);
+            let d = 0;
+            if (c == 61 && i + k >= n - pad) {
+                d = 0;
+            } else {
+                d = _PgBase64_Value(c);
+                if (d < 0) {
+                    err = "Invalid base64 character at " + __int_to_string(i + k);
+                }
+            }
+            v = (v << 6) | d;
+            k = k + 1;
+        }
+        __buffer_set(out, o, (v >> 16) & 255);
+        __buffer_set(out, o + 1, (v >> 8) & 255);
+        __buffer_set(out, o + 2, v & 255);
+        i = i + 4;
+        o = o + 3;
+    }
+    let bytes = "";
+    if (err == null) {
+        bytes = __bytes_to_string(out, 0, outLen);
+    }
+    __free_bytes(src);
+    __free_bytes(out);
+    if (err != null) {
+        return ["", err];
+    }
+    return [bytes, null];
+}

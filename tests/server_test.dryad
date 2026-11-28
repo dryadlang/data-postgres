@@ -1,0 +1,236 @@
+// @auto-test
+// Tests against a running PostgreSQL server. scripts/test.sh runs them when
+// PGTEST_URL is set (postgres://user@host:port/database); the password comes
+// from PGPASSWORD. They create and drop tables named dryad_*.
+
+import { PgDriver } from "../src/postgres";
+import {
+    IDataSession, Data_Open, Data_Execute, Data_Query, Data_Scalar, Data_Transaction,
+    DataConformance_Run
+} from "@std/data";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function url() {
+    return "postgres:" + __string_slice_after_scheme(__getenv("PGTEST_URL"));
+}
+
+// PGTEST_URL is postgres://...; Data_Open wants it as is.
+function __string_slice_after_scheme(text) {
+    let n = __string_length(text);
+    let h = __alloc_bytes(n + 1);
+    __string_to_bytes(text, h, 0);
+    let rest = __bytes_to_string(h, 9, n - 9);
+    __free_bytes(h);
+    return rest;
+}
+
+// "postgres://user@..." -> "postgres://user:password@...".
+function _withPassword(target, password) {
+    let n = __string_length(target);
+    let h = __alloc_bytes(n + 1);
+    __string_to_bytes(target, h, 0);
+    let at = 0;
+    while (__buffer_get(h, at) != 64) {
+        at = at + 1;
+    }
+    let result = __bytes_to_string(h, 0, at) + ":" + password + __bytes_to_string(h, at, n - at);
+    __free_bytes(h);
+    return result;
+}
+
+function connect() {
+    return Data_Open(url())[0];
+}
+
+function test_conformance() {
+    let failures = DataConformance_Run(url(), "dryad_conformance");
+    if (__runtime_array_length(failures) != 0) {
+        return failures[0];
+    }
+    return true;
+}
+
+function test_types_round_trip() {
+    let db = connect();
+    Data_Execute(db, "DROP TABLE IF EXISTS dryad_types");
+    Data_Execute(db, "CREATE TABLE dryad_types (i8 BIGINT, i4 INTEGER, i2 SMALLINT, f8 DOUBLE PRECISION, f4 REAL, b BOOLEAN, t TEXT, n NUMERIC, d DATE, j JSONB, u UUID)");
+    let inserted = Data_Execute(db, "INSERT INTO dryad_types VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [9223372036854775807, 0 - 2147483648, 32767, 0.1, 1.5, true, "olá ✓ 'quoted'", "12345678901234567890.123", "2026-11-28", "{\"k\": [1, 2]}", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]);
+    let rows = Data_Query(db, "SELECT * FROM dryad_types");
+    let row = rows[0][0];
+    let nulls = Data_Query(db, "SELECT NULL::int AS a, NULL::text AS b, NULL::float8 AS c, ''::text AS e");
+    Data_Execute(db, "DROP TABLE dryad_types");
+    db.dispose();
+    return all([
+        ["inserted", inserted[0], 1],
+        ["int8 max", row.i8, 9223372036854775807],
+        ["int4 min", row.i4, 0 - 2147483648],
+        ["int2", row.i2, 32767],
+        ["float8 exact", row.f8 == 0.1, true],
+        ["float4", row.f4, 1.5],
+        ["bool", row.b, true],
+        ["unicode text", row.t, "olá ✓ 'quoted'"],
+        ["numeric as text", row.n, "12345678901234567890.123"],
+        ["date as ISO text", row.d, "2026-11-28"],
+        ["jsonb as text", row.j, "{\"k\": [1, 2]}"],
+        ["uuid as text", row.u, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"],
+        ["null int", nulls[0][0].a, null],
+        ["null text", nulls[0][0].b, null],
+        ["null float", nulls[0][0].c, null],
+        ["empty string is not null", nulls[0][0].e, ""]
+    ]);
+}
+
+function test_parameters() {
+    let db = connect();
+    let typed = Data_Scalar(db, "SELECT ?::int + ?", [40, 2]);
+    let text = Data_Scalar(db, "SELECT ? || '!'", ["hi"]);
+    let native = Data_Scalar(db, "SELECT '{\"a\": 1}'::jsonb ? 'a' AND $1", [true]);
+    let injection = Data_Scalar(db, "SELECT ?", ["'; DROP TABLE x; --"]);
+    let mismatch = Data_Scalar(db, "SELECT ?, ?", [1]);
+    let nativeMismatch = Data_Scalar(db, "SELECT $1, $2", [1]);
+    let unsupported = Data_Scalar(db, "SELECT ?", [[1]]);
+    let floats = Data_Scalar(db, "SELECT ?::float8 * 3", [1.0 / 3.0]);
+    db.dispose();
+    return all([
+        ["typed", typed[0], 42],
+        ["text", text[0], "hi!"],
+        ["$n style keeps jsonb ?", native[0], true],
+        ["parameters are values", injection[0], "'; DROP TABLE x; --"],
+        ["count mismatch", mismatch[1], "Expected 2 parameters, got 1"],
+        ["$n count mismatch", nativeMismatch[1], "Expected 2 parameters, got 1"],
+        ["unsupported kind", unsupported[1], "Parameter 1 has unsupported type array"],
+        ["float parameter exact", floats[0], (1.0 / 3.0) * 3.0]
+    ]);
+}
+
+function _transferOk(db) {
+    Data_Execute(db, "UPDATE dryad_accounts SET balance = balance - 10 WHERE id = 1");
+    Data_Execute(db, "UPDATE dryad_accounts SET balance = balance + 10 WHERE id = 2");
+    return null;
+}
+
+function _transferFails(db) {
+    Data_Execute(db, "UPDATE dryad_accounts SET balance = balance - 99 WHERE id = 1");
+    return "insufficient funds";
+}
+
+function test_transactions() {
+    let db = connect();
+    Data_Execute(db, "DROP TABLE IF EXISTS dryad_accounts");
+    Data_Execute(db, "CREATE TABLE dryad_accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)");
+    Data_Execute(db, "INSERT INTO dryad_accounts VALUES (1, 100), (2, 0)");
+    let ok = Data_Transaction(db, _transferOk);
+    let failed = Data_Transaction(db, _transferFails);
+    let balance = Data_Scalar(db, "SELECT balance FROM dryad_accounts WHERE id = 1")[0];
+
+    // A failing statement aborts the transaction; COMMIT then reports it.
+    let tx = db.begin()[0];
+    Data_Execute(db, "UPDATE dryad_accounts SET balance = 0 WHERE id = 2");
+    let broken = Data_Execute(db, "INSERT INTO dryad_accounts VALUES (1, 1)");
+    let afterError = Data_Scalar(db, "SELECT 1");
+    let commit = tx.commit();
+    let kept = Data_Scalar(db, "SELECT balance FROM dryad_accounts WHERE id = 2")[0];
+    let usable = Data_Scalar(db, "SELECT 1")[0];
+
+    // Disposing the session rolls back an open transaction.
+    db.begin();
+    Data_Execute(db, "DELETE FROM dryad_accounts");
+    db.dispose();
+    let other = connect();
+    let survived = Data_Scalar(other, "SELECT count(*) FROM dryad_accounts")[0];
+    Data_Execute(other, "DROP TABLE dryad_accounts");
+    other.dispose();
+    return all([
+        ["commit", ok, null],
+        ["work error", failed, "insufficient funds"],
+        ["rolled back", balance, 90],
+        ["duplicate key", broken[1], "duplicate key value violates unique constraint \"dryad_accounts_pkey\": Key (id)=(1) already exists. (SQLSTATE 23505)"],
+        ["aborted transaction", afterError[1], "current transaction is aborted, commands ignored until end of transaction block (SQLSTATE 25P02)"],
+        ["commit of a failed transaction", commit, "The transaction was rolled back because a statement in it failed"],
+        ["nothing kept", kept, 10],
+        ["session usable afterwards", usable, 1],
+        ["dispose rolled back", survived, 2]
+    ]);
+}
+
+function test_errors_and_disposal() {
+    let db = connect();
+    let syntax = Data_Execute(db, "SELEC 1");
+    let missing = Data_Query(db, "SELECT * FROM dryad_missing");
+    let wrongKind = Data_Query(db, "CREATE TEMP TABLE dryad_tmp (a int)");
+    let created = Data_Scalar(db, "SELECT count(*) FROM pg_class WHERE relname = 'dryad_tmp'")[0];
+    let multiple = Data_Execute(db, "SELECT 1; SELECT 2");
+    let empty = Data_Execute(db, "");
+    db.dispose();
+    db.dispose();
+    return all([
+        ["syntax", syntax[1], "syntax error at or near \"SELEC\" (SQLSTATE 42601)"],
+        ["missing table", missing[1], "relation \"dryad_missing\" does not exist (SQLSTATE 42P01)"],
+        ["query() refuses DDL", wrongKind[1], "query() needs a statement that returns rows; use execute()"],
+        ["and did not run it", created, 0],
+        ["one statement per call", multiple[1], "cannot insert multiple commands into a prepared statement (SQLSTATE 42601)"],
+        ["empty statement", empty[0], 0],
+        ["disposed", db.query("SELECT 1", [])[1], "Cannot access disposed object: PgSession"],
+        ["disposed begin", db.begin()[1], "Cannot access disposed object: PgSession"]
+    ]);
+}
+
+function test_connection_errors() {
+    let wrongDb = Data_Open(url() + "_nope");
+    let wrongPassword = Data_Open(_withPassword(url(), "wrong"));
+    let noServer = Data_Open("postgres://dryad@127.0.0.1:1/x");
+    let noSsl = Data_Open(url() + "?sslmode=require");
+    return all([
+        ["unknown database", wrongDb[1], "database \"dryad_test_nope\" does not exist (SQLSTATE 3D000)"],
+        ["wrong password", wrongPassword[1], "password authentication failed for user \"dryad\" (SQLSTATE 28P01)"],
+        ["no server", __string_starts_with(noServer[1], "Cannot connect to PostgreSQL at 127.0.0.1:1"), true],
+        ["server without SSL", noSsl[1] == "The PostgreSQL server does not accept SSL connections (sslmode=require)" || noSsl[1] == "sslmode=require needs a Dryad build with TLS support", true]
+    ]);
+}
+
+function test_session_details() {
+    let db = connect();
+    let many = Data_Query(db, "SELECT g, repeat('x', 100) AS pad FROM generate_series(1, 2000) AS g");
+    let version = db.parameters.server_version;
+    let status = db.status;
+    db.dispose();
+    return all([
+        ["is a session", db instanceof IDataSession, true],
+        ["many rows", __runtime_array_length(many[0]), 2000],
+        ["last row", many[0][1999].g, 2000],
+        ["server_version reported", __runtime_value_kind(version), "string"],
+        ["idle", status, "I"]
+    ]);
+}

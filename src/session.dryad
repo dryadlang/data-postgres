@@ -1,0 +1,548 @@
+// @dryad/data-postgres/session.dryad
+// PgSession: an IDataSession over one PostgreSQL connection, and
+// PgTransaction.
+//
+// Each statement uses the extended query protocol in two round trips:
+//   1. Parse + Describe + Sync: the server checks the SQL and says whether
+//      it returns rows, before anything runs. execute()/query() can then
+//      refuse the wrong kind of statement without side effects.
+//   2. Bind (parameters as values) + Execute + Sync.
+
+import {
+    ArgumentException,
+    InvalidOperationException,
+    NetworkException,
+    ObjectDisposedException
+} from "@std/core/exceptions";
+import { IDataSession, IDataTransaction, ArrayRowCursor } from "@std/data";
+import { TcpClient_Connect } from "@std/net/tcp_client";
+import { TlsStream_Connect, TlsStream_IsAvailable, TlsOptions } from "@std/net/tls_stream";
+import {
+    PgWire,
+    PgWire_Message,
+    PgWire_Int32,
+    PgWire_Int16,
+    PgWire_CString
+} from "./protocol/wire";
+import { PgType_Decode, PgType_Encode, PgType_IsBinary } from "./protocol/types";
+import { PgScramClient, PgScram_Nonce } from "./auth/scram";
+import { _PgSql_Rewrite } from "./sql";
+
+// The text of an ErrorResponse: "message (SQLSTATE code)".
+function _PgSession_ErrorText(reader) {
+    let message = "";
+    let code = "";
+    let detail = "";
+    while (reader.remaining() > 0) {
+        let field = reader.byte();
+        if (field == 0) {
+            return _PgSession_Format(message, code, detail);
+        }
+        let value = reader.cstring();
+        if (field == 77) {
+            message = value;
+        } else if (field == 67) {
+            code = value;
+        } else if (field == 68) {
+            detail = value;
+        }
+    }
+    return _PgSession_Format(message, code, detail);
+}
+
+function _PgSession_Format(message, code, detail) {
+    let text = message;
+    if (detail != "") {
+        text = text + ": " + detail;
+    }
+    if (code != "") {
+        text = text + " (SQLSTATE " + code + ")";
+    }
+    return text;
+}
+
+// How sslmode translates to certificate checks (libpq's meanings):
+// require encrypts without authenticating the server; verify-ca checks the
+// chain; verify-full checks the chain and the host name. sslrootcert, when
+// given, replaces the system's CAs for the checks.
+function _PgSession_TlsOptions(config) {
+    let options = new TlsOptions();
+    if (config.sslmode == "require") {
+        options.verify = false;
+        return options;
+    }
+    options.checkHostname = config.sslmode == "verify-full";
+    options.caFile = config.sslrootcert;
+    return options;
+}
+
+// The affected-row count in a CommandComplete tag ("INSERT 0 3",
+// "UPDATE 2", "CREATE TABLE" -> 0).
+function _PgSession_TagCount(tag) {
+    let n = __string_length(tag);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(tag, bytes, 0);
+    let i = n;
+    while (i > 0 && __buffer_get(bytes, i - 1) >= 48 && __buffer_get(bytes, i - 1) <= 57) {
+        i = i - 1;
+    }
+    let count = 0;
+    if (i < n && i > 0 && __buffer_get(bytes, i - 1) == 32) {
+        let j = i;
+        while (j < n) {
+            count = count * 10 + (__buffer_get(bytes, j) - 48);
+            j = j + 1;
+        }
+    }
+    __free_bytes(bytes);
+    return count;
+}
+
+// What the server sent back for one statement.
+class _PgResult {
+    constructor() {
+        this.error = null;
+        this.columns = [];
+        this.types = [];
+        this.rows = [];
+        this.hasRows = false;
+        this.affected = 0;
+        this.parameterCount = 0;
+    }
+}
+
+class PgSession implements IDataSession {
+    constructor(config) {
+        this._config = config;
+        this._client = null;
+        this._wire = null;
+        this._transaction = null;
+        // Transaction status from the last ReadyForQuery: I, T or E.
+        this.status = "I";
+        // ParameterStatus values reported by the server (server_version...).
+        this.parameters = __runtime_create_object();
+    }
+
+    // ---- connection ---------------------------------------------------------
+
+    // Connects and authenticates. Returns null or an error.
+    _connect() {
+        let config = this._config;
+        let client = TcpClient_Connect(config.host, config.port);
+        if (client._lastError != null) {
+            return NetworkException("Cannot connect to PostgreSQL at " + config.host + ":" + __int_to_string(config.port) + ": " + client._lastError);
+        }
+        this._client = client;
+        this._wire = new PgWire(client.getStream());
+        if (config.sslmode != "disable") {
+            let err = this._startTls();
+            if (err != null) {
+                this._close();
+                return err;
+            }
+        }
+        let payload = PgWire_Int32(196608)
+            + PgWire_CString("user") + PgWire_CString(config.user)
+            + PgWire_CString("database") + PgWire_CString(config.database)
+            + PgWire_CString("application_name") + PgWire_CString(config.applicationName)
+            + PgWire_CString("client_encoding") + PgWire_CString("UTF8")
+            + PgWire_CString("");
+        let err = this._wire.send(PgWire_Message("", payload));
+        if (err == null) {
+            err = this._authenticate();
+        }
+        if (err != null) {
+            this._close();
+        }
+        return err;
+    }
+
+    // SSLRequest, then TLS over the same socket.
+    _startTls() {
+        if (!TlsStream_IsAvailable()) {
+            return NetworkException("sslmode=" + this._config.sslmode + " needs a Dryad build with TLS support");
+        }
+        let err = this._wire.send(PgWire_Message("", PgWire_Int32(80877103)));
+        if (err != null) {
+            return err;
+        }
+        let answer = this._wire.readByte();
+        if (answer[1] != null) {
+            return answer[1];
+        }
+        if (answer[0] != 83) {
+            return NetworkException("The PostgreSQL server does not accept SSL connections (sslmode=" + this._config.sslmode + ")");
+        }
+        let tls = TlsStream_Connect(this._client._socket._fd, this._config.host, _PgSession_TlsOptions(this._config));
+        if (__runtime_value_kind(tls) == "string") {
+            return NetworkException("TLS handshake with PostgreSQL failed: " + tls);
+        }
+        this._wire.stream = tls;
+        return null;
+    }
+
+    _needPassword() {
+        if (this._config.password == null) {
+            return "The PostgreSQL server asks for a password: put it in the URL or in PGPASSWORD";
+        }
+        return null;
+    }
+
+    // Answers authentication requests until ReadyForQuery. Returns null or
+    // an error.
+    _authenticate() {
+        let scram = null;
+        while (true) {
+            let message = this._wire.readMessage();
+            if (message[2] != null) {
+                return message[2];
+            }
+            let type = message[0];
+            let reader = message[1];
+            if (type == "E") {
+                return _PgSession_ErrorText(reader);
+            }
+            if (type == "R") {
+                let code = reader.int32();
+                let err = null;
+                if (code == 3) {
+                    err = this._needPassword();
+                    if (err == null) {
+                        err = this._wire.send(PgWire_Message("p", PgWire_CString(this._config.password)));
+                    }
+                } else if (code == 5) {
+                    err = "md5 password authentication is not supported; configure the server for scram-sha-256";
+                } else if (code == 10) {
+                    let scramOffered = false;
+                    while (reader.remaining() > 1) {
+                        if (reader.cstring() == "SCRAM-SHA-256") {
+                            scramOffered = true;
+                        }
+                    }
+                    err = this._needPassword();
+                    if (err == null && !scramOffered) {
+                        err = "The server offers no SASL mechanism this client supports (SCRAM-SHA-256)";
+                    }
+                    let nonce = null;
+                    if (err == null) {
+                        nonce = PgScram_Nonce();
+                        if (nonce == null) {
+                            err = "Cannot read random bytes for the SCRAM nonce";
+                        }
+                    }
+                    if (err == null) {
+                        scram = new PgScramClient("", this._config.password, nonce);
+                        let first = scram.firstMessage();
+                        err = this._wire.send(PgWire_Message("p", PgWire_CString("SCRAM-SHA-256") + PgWire_Int32(__string_length(first)) + first));
+                    }
+                } else if (code == 11) {
+                    if (scram == null) {
+                        err = "Unexpected SASL message from the server";
+                    } else {
+                        let reply = scram.finalMessage(reader.rest());
+                        err = reply[1];
+                        if (err == null) {
+                            err = this._wire.send(PgWire_Message("p", reply[0]));
+                        }
+                    }
+                } else if (code == 12) {
+                    if (scram == null) {
+                        err = "Unexpected SASL message from the server";
+                    } else {
+                        err = scram.verify(reader.rest());
+                    }
+                } else if (code != 0) {
+                    err = "Unsupported PostgreSQL authentication method (code " + __int_to_string(code) + ")";
+                }
+                if (err != null) {
+                    return err;
+                }
+            } else if (type == "S") {
+                let name = reader.cstring();
+                __runtime_object_set(this.parameters, name, reader.cstring());
+            } else if (type == "Z") {
+                this.status = reader.bytes(1);
+                return null;
+            }
+            // K (BackendKeyData) and N (NoticeResponse) need no answer.
+        }
+    }
+
+    _close() {
+        if (this._wire != null) {
+            this._wire.send(PgWire_Message("X", ""));
+            this._wire.dispose();
+            this._wire = null;
+        }
+        if (this._client != null) {
+            this._client.close();
+            this._client = null;
+        }
+        return null;
+    }
+
+    // ---- statements ---------------------------------------------------------
+
+    // Reads until ReadyForQuery. `handler(type, reader, state)` sees every
+    // other message; `state.error` collects the first ErrorResponse.
+    // Returns null or an error (the server's, or a connection error).
+    _drain(state) {
+        while (true) {
+            let message = this._wire.readMessage();
+            if (message[2] != null) {
+                this._close();
+                return message[2];
+            }
+            let type = message[0];
+            let reader = message[1];
+            if (type == "Z") {
+                this.status = reader.bytes(1);
+                return state.error;
+            }
+            if (type == "E") {
+                if (state.error == null) {
+                    state.error = _PgSession_ErrorText(reader);
+                }
+            } else if (type == "T") {
+                let count = reader.int16();
+                let i = 0;
+                while (i < count) {
+                    __runtime_array_push(state.columns, reader.cstring());
+                    reader.int32();
+                    reader.int16();
+                    __runtime_array_push(state.types, reader.int32());
+                    reader.int16();
+                    reader.int32();
+                    reader.int16();
+                    i = i + 1;
+                }
+                state.hasRows = true;
+            } else if (type == "t") {
+                state.parameterCount = reader.int16();
+            } else if (type == "D") {
+                let count = reader.int16();
+                let row = [];
+                let i = 0;
+                while (i < count) {
+                    let length = reader.int32();
+                    if (length < 0) {
+                        __runtime_array_push(row, null);
+                    } else {
+                        __runtime_array_push(row, PgType_Decode(state.types[i], reader, length));
+                    }
+                    i = i + 1;
+                }
+                __runtime_array_push(state.rows, row);
+            } else if (type == "C") {
+                state.affected = _PgSession_TagCount(reader.cstring());
+            }
+            // 1 ParseComplete, 2 BindComplete, n NoData, I EmptyQuery,
+            // N NoticeResponse, S ParameterStatus: nothing to keep.
+        }
+    }
+
+    _state() {
+        return new _PgResult();
+    }
+
+    // Runs one statement. `wantRows`: true for query(), false for execute().
+    // Returns [state, error].
+    _run(sql, params, wantRows) {
+        if (this._wire == null) {
+            return [null, ObjectDisposedException("PgSession")];
+        }
+        if (__runtime_value_kind(sql) != "string") {
+            return [null, ArgumentException("sql must be a string")];
+        }
+        if (params == null) {
+            params = [];
+        }
+        if (__runtime_value_kind(params) != "array") {
+            return [null, ArgumentException("params must be an array")];
+        }
+        let count = __runtime_array_length(params);
+        let encoded = [];
+        let i = 0;
+        while (i < count) {
+            let parameter = PgType_Encode(params[i], i + 1);
+            if (parameter[3] != null) {
+                return [null, ArgumentException(parameter[3])];
+            }
+            __runtime_array_push(encoded, parameter);
+            i = i + 1;
+        }
+        let rewritten = _PgSql_Rewrite(sql);
+        if (!rewritten[2] && rewritten[1] != count) {
+            return [null, ArgumentException("Expected " + __int_to_string(rewritten[1]) + " parameters, got " + __int_to_string(count))];
+        }
+
+        // Round trip 1: Parse + Describe statement + Sync.
+        let types = "";
+        i = 0;
+        while (i < count) {
+            types = types + PgWire_Int32(encoded[i][0]);
+            i = i + 1;
+        }
+        let parse = PgWire_Message("P", PgWire_CString("") + PgWire_CString(rewritten[0]) + PgWire_Int16(count) + types);
+        let describe = PgWire_Message("D", "S" + PgWire_CString(""));
+        let err = this._wire.send(parse + describe + PgWire_Message("S", ""));
+        if (err != null) {
+            this._close();
+            return [null, err];
+        }
+        let described = this._state();
+        err = this._drain(described);
+        if (err != null) {
+            return [null, err];
+        }
+        if (described.parameterCount != count) {
+            return [null, ArgumentException("Expected " + __int_to_string(described.parameterCount) + " parameters, got " + __int_to_string(count))];
+        }
+        if (wantRows && !described.hasRows) {
+            return [null, InvalidOperationException("query() needs a statement that returns rows; use execute()")];
+        }
+        if (!wantRows && described.hasRows) {
+            return [null, InvalidOperationException("execute() does not return rows; use query()")];
+        }
+
+        // Round trip 2: Bind + Execute + Sync.
+        let formats = PgWire_Int16(count);
+        let values = PgWire_Int16(count);
+        i = 0;
+        while (i < count) {
+            formats = formats + PgWire_Int16(encoded[i][1]);
+            if (encoded[i][2] == null) {
+                values = values + PgWire_Int32(0 - 1);
+            } else {
+                values = values + PgWire_Int32(__string_length(encoded[i][2])) + encoded[i][2];
+            }
+            i = i + 1;
+        }
+        let columnCount = __runtime_array_length(described.types);
+        let resultFormats = PgWire_Int16(columnCount);
+        i = 0;
+        while (i < columnCount) {
+            if (PgType_IsBinary(described.types[i])) {
+                resultFormats = resultFormats + PgWire_Int16(1);
+            } else {
+                resultFormats = resultFormats + PgWire_Int16(0);
+            }
+            i = i + 1;
+        }
+        let bind = PgWire_Message("B", PgWire_CString("") + PgWire_CString("") + formats + values + resultFormats);
+        let execute = PgWire_Message("E", PgWire_CString("") + PgWire_Int32(0));
+        err = this._wire.send(bind + execute + PgWire_Message("S", ""));
+        if (err != null) {
+            this._close();
+            return [null, err];
+        }
+        let result = this._state();
+        result.columns = described.columns;
+        result.types = described.types;
+        result.hasRows = described.hasRows;
+        err = this._drain(result);
+        if (err != null) {
+            return [null, err];
+        }
+        return [result, null];
+    }
+
+    // A simple-protocol statement without parameters (BEGIN, COMMIT...).
+    // Returns [tag count state, error].
+    _simple(sql) {
+        if (this._wire == null) {
+            return [null, ObjectDisposedException("PgSession")];
+        }
+        let err = this._wire.send(PgWire_Message("Q", PgWire_CString(sql)));
+        if (err != null) {
+            this._close();
+            return [null, err];
+        }
+        let state = this._state();
+        err = this._drain(state);
+        if (err != null) {
+            return [null, err];
+        }
+        return [state, null];
+    }
+
+    execute(sql, params = []) {
+        let result = this._run(sql, params, false);
+        if (result[1] != null) {
+            return [0, result[1]];
+        }
+        return [result[0].affected, null];
+    }
+
+    query(sql, params = []) {
+        let result = this._run(sql, params, true);
+        if (result[1] != null) {
+            return [null, result[1]];
+        }
+        return [new ArrayRowCursor(result[0].columns, result[0].rows), null];
+    }
+
+    begin() {
+        if (this._wire == null) {
+            return [null, ObjectDisposedException("PgSession")];
+        }
+        if (this._transaction != null) {
+            return [null, InvalidOperationException("A transaction is already active on this session")];
+        }
+        let started = this._simple("BEGIN");
+        if (started[1] != null) {
+            return [null, started[1]];
+        }
+        this._transaction = new PgTransaction(this);
+        return [this._transaction, null];
+    }
+
+    dispose() {
+        if (this._wire == null) {
+            return null;
+        }
+        if (this._transaction != null) {
+            this._transaction.rollback();
+        }
+        return this._close();
+    }
+}
+
+class PgTransaction implements IDataTransaction {
+    constructor(session) {
+        this._session = session;
+    }
+
+    _end(statement) {
+        if (this._session == null) {
+            return InvalidOperationException("The transaction has already ended");
+        }
+        let session = this._session;
+        this._session = null;
+        session._transaction = null;
+        let failed = session.status == "E";
+        let result = session._simple(statement);
+        if (result[1] != null) {
+            return result[1];
+        }
+        if (statement == "COMMIT" && failed) {
+            return InvalidOperationException("The transaction was rolled back because a statement in it failed");
+        }
+        return null;
+    }
+
+    commit() {
+        return this._end("COMMIT");
+    }
+
+    rollback() {
+        return this._end("ROLLBACK");
+    }
+
+    dispose() {
+        if (this._session != null) {
+            this.rollback();
+        }
+        return null;
+    }
+}

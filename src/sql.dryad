@@ -1,0 +1,125 @@
+// @dryad/data-postgres/sql.dryad
+// Placeholders: the @std/data contracts use `?`, PostgreSQL uses $1, $2...
+// Internal.
+//
+// _PgSql_Rewrite turns each `?` into $1, $2... outside string literals
+// ('...', E'...', $tag$...$tag$), quoted identifiers ("...") and comments
+// (-- and /* */). SQL that already uses $n placeholders is left as written,
+// so `?` stays available for jsonb operators (`?`, `?|`, `?&`).
+
+function _PgSql_IsWord(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57) || c >= 128;
+}
+
+// End (exclusive) of a $tag$ opener starting at `i`, or -1 if `i` does not
+// start one. $1 (a parameter) is not a tag.
+function _PgSql_DollarTagEnd(bytes, n, i) {
+    let j = i + 1;
+    if (j < n && __buffer_get(bytes, j) >= 48 && __buffer_get(bytes, j) <= 57) {
+        return 0 - 1;
+    }
+    while (j < n && _PgSql_IsWord(__buffer_get(bytes, j))) {
+        j = j + 1;
+    }
+    if (j < n && __buffer_get(bytes, j) == 36) {
+        return j + 1;
+    }
+    return 0 - 1;
+}
+
+// Rewrites placeholders. Returns [sql, placeholderCount, usesDollar]:
+// `usesDollar` is true when the SQL already had $n placeholders (then
+// nothing is rewritten and the count is 0).
+function _PgSql_Rewrite(sql) {
+    let n = __string_length(sql);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(sql, bytes, 0);
+    // Pass 1 finds `?` and `$n` outside literals; pass 2 rewrites.
+    let marks = [];
+    let dollar = false;
+    let i = 0;
+    while (i < n) {
+        let c = __buffer_get(bytes, i);
+        if (c == 39) {
+            // '...' with '' escapes; E'...' also has backslash escapes.
+            let escapes = i > 0 && (__buffer_get(bytes, i - 1) == 69 || __buffer_get(bytes, i - 1) == 101)
+                && (i < 2 || !_PgSql_IsWord(__buffer_get(bytes, i - 2)));
+            i = i + 1;
+            let open = true;
+            while (i < n && open) {
+                let d = __buffer_get(bytes, i);
+                if (escapes && d == 92) {
+                    i = i + 2;
+                } else if (d == 39) {
+                    if (i + 1 < n && __buffer_get(bytes, i + 1) == 39) {
+                        i = i + 2;
+                    } else {
+                        open = false;
+                        i = i + 1;
+                    }
+                } else {
+                    i = i + 1;
+                }
+            }
+        } else if (c == 34) {
+            i = i + 1;
+            while (i < n && __buffer_get(bytes, i) != 34) {
+                i = i + 1;
+            }
+            i = i + 1;
+        } else if (c == 45 && i + 1 < n && __buffer_get(bytes, i + 1) == 45) {
+            while (i < n && __buffer_get(bytes, i) != 10) {
+                i = i + 1;
+            }
+        } else if (c == 47 && i + 1 < n && __buffer_get(bytes, i + 1) == 42) {
+            i = i + 2;
+            while (i < n && !(__buffer_get(bytes, i) == 42 && i + 1 < n && __buffer_get(bytes, i + 1) == 47)) {
+                i = i + 1;
+            }
+            i = i + 2;
+        } else if (c == 36) {
+            let tagEnd = _PgSql_DollarTagEnd(bytes, n, i);
+            if (tagEnd < 0) {
+                if (i + 1 < n && __buffer_get(bytes, i + 1) >= 48 && __buffer_get(bytes, i + 1) <= 57
+                    && (i == 0 || !_PgSql_IsWord(__buffer_get(bytes, i - 1)))) {
+                    dollar = true;
+                }
+                i = i + 1;
+            } else {
+                // $tag$ ... $tag$
+                let tag = __bytes_to_string(bytes, i, tagEnd - i);
+                let tagLength = tagEnd - i;
+                i = tagEnd;
+                let closed = false;
+                while (i < n && !closed) {
+                    if (__buffer_get(bytes, i) == 36 && i + tagLength <= n && __bytes_to_string(bytes, i, tagLength) == tag) {
+                        closed = true;
+                        i = i + tagLength;
+                    } else {
+                        i = i + 1;
+                    }
+                }
+            }
+        } else {
+            if (c == 63) {
+                __runtime_array_push(marks, i);
+            }
+            i = i + 1;
+        }
+    }
+    if (dollar || __runtime_array_length(marks) == 0) {
+        __free_bytes(bytes);
+        return [sql, 0, dollar];
+    }
+    let out = "";
+    let start = 0;
+    let k = 0;
+    while (k < __runtime_array_length(marks)) {
+        out = out + __bytes_to_string(bytes, start, marks[k] - start) + "$" + __int_to_string(k + 1);
+        start = marks[k] + 1;
+        k = k + 1;
+    }
+    out = out + __bytes_to_string(bytes, start, n - start);
+    __free_bytes(bytes);
+    return [out, __runtime_array_length(marks), false];
+}

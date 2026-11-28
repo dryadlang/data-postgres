@@ -1,0 +1,146 @@
+// @dryad/data-postgres/crypto/sha256.dryad
+// SHA-256 (FIPS 180-4) in pure Dryad, for SCRAM-SHA-256 authentication.
+// Byte strings are Dryad strings holding raw bytes. Internal.
+
+let _PgSha256_K = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+];
+
+let _PgSha256_Mask = 4294967295;
+
+// The initial hash state (a fresh array each time).
+function _PgSha256_Init() {
+    return [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+}
+
+// Processes the 64-byte block at `offset` of raw handle `bytes` into `state`
+// (an array of 8 words, updated in place). `w` is a 64-entry scratch array.
+function _PgSha256_Compress(state, bytes, offset, w) {
+    let t = 0;
+    while (t < 16) {
+        let p = offset + t * 4;
+        w[t] = (__buffer_get(bytes, p) << 24) | (__buffer_get(bytes, p + 1) << 16) | (__buffer_get(bytes, p + 2) << 8) | __buffer_get(bytes, p + 3);
+        t = t + 1;
+    }
+    return _PgSha256_Rounds(state, w);
+}
+
+// Processes the block whose 16 words are already in w[0..15] into `state`.
+function _PgSha256_Rounds(state, w) {
+    let M = _PgSha256_Mask;
+    let K = _PgSha256_K;
+    let t = 16;
+    while (t < 64) {
+        let x = w[t - 15];
+        let y = w[t - 2];
+        let s0 = (((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3)) & M;
+        let s1 = (((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10)) & M;
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & M;
+        t = t + 1;
+    }
+    let a = state[0];
+    let b = state[1];
+    let c = state[2];
+    let d = state[3];
+    let e = state[4];
+    let f = state[5];
+    let g = state[6];
+    let h = state[7];
+    t = 0;
+    while (t < 64) {
+        let S1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & M;
+        let ch = (e & f) ^ ((e ^ M) & g);
+        let t1 = (h + S1 + ch + K[t] + w[t]) & M;
+        let S0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & M;
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (S0 + maj) & M;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & M;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & M;
+        t = t + 1;
+    }
+    state[0] = (state[0] + a) & M;
+    state[1] = (state[1] + b) & M;
+    state[2] = (state[2] + c) & M;
+    state[3] = (state[3] + d) & M;
+    state[4] = (state[4] + e) & M;
+    state[5] = (state[5] + f) & M;
+    state[6] = (state[6] + g) & M;
+    state[7] = (state[7] + h) & M;
+    return null;
+}
+
+// A 64-entry scratch array for _PgSha256_Compress.
+function _PgSha256_Scratch() {
+    let w = [];
+    let i = 0;
+    while (i < 64) {
+        __runtime_array_push(w, 0);
+        i = i + 1;
+    }
+    return w;
+}
+
+// Hashes `data` (a byte string) starting from `state`, as if `prefixBytes`
+// bytes (a multiple of 64) had already been processed into it. Returns the
+// 32-byte digest. `state` is consumed.
+function _PgSha256_Finish(state, data, prefixBytes) {
+    let n = __string_length(data);
+    let total = ((n + 9 + 63) / 64) * 64;
+    let bytes = __alloc_bytes(total);
+    let i = 0;
+    while (i < total) {
+        __buffer_set(bytes, i, 0);
+        i = i + 1;
+    }
+    __string_to_bytes(data, bytes, 0);
+    __buffer_set(bytes, n, 128);
+    let bits = (n + prefixBytes) * 8;
+    i = 0;
+    while (i < 8) {
+        __buffer_set(bytes, total - 1 - i, (bits >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    let w = _PgSha256_Scratch();
+    let offset = 0;
+    while (offset < total) {
+        _PgSha256_Compress(state, bytes, offset, w);
+        offset = offset + 64;
+    }
+    __free_bytes(bytes);
+    return _PgSha256_StateBytes(state);
+}
+
+// The 32 bytes of a hash state, big-endian.
+function _PgSha256_StateBytes(state) {
+    let out = __alloc_bytes(32);
+    let i = 0;
+    while (i < 8) {
+        let v = state[i];
+        __buffer_set(out, i * 4, (v >> 24) & 255);
+        __buffer_set(out, i * 4 + 1, (v >> 16) & 255);
+        __buffer_set(out, i * 4 + 2, (v >> 8) & 255);
+        __buffer_set(out, i * 4 + 3, v & 255);
+        i = i + 1;
+    }
+    let digest = __bytes_to_string(out, 0, 32);
+    __free_bytes(out);
+    return digest;
+}
+
+// SHA-256 of a byte string: 32 raw bytes.
+function PgSha256(data) {
+    return _PgSha256_Finish(_PgSha256_Init(), data, 0);
+}

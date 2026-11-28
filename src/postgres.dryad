@@ -1,0 +1,36 @@
+// @dryad/data-postgres/postgres.dryad
+// PostgreSQL provider for @std/data, in pure Dryad over @std/net.
+//
+//   import "@dryad/data-postgres";
+//   import { Data_Open } from "@std/data";
+//   let db = Data_Open("postgres://app@localhost:5432/shop")[0];
+//
+// Importing this module registers the driver under the name "postgres".
+
+import { IDataDriver, Data_RegisterDriver } from "@std/data";
+import { PgTarget_Parse, PgConfig } from "./target";
+import { PgSession, PgTransaction } from "./session";
+
+class PgDriver implements IDataDriver {
+    name: string {
+        get {
+            return "postgres";
+        }
+    }
+
+    // `target`: //user[:password]@host[:port]/database[?options]
+    open(target) {
+        let parsed = PgTarget_Parse(target);
+        if (parsed[1] != null) {
+            return [null, parsed[1]];
+        }
+        let session = new PgSession(parsed[0]);
+        let err = session._connect();
+        if (err != null) {
+            return [null, err];
+        }
+        return [session, null];
+    }
+}
+
+Data_RegisterDriver(new PgDriver());

@@ -1,0 +1,9 @@
+# Same rules as dryadlang/docs.
+config:
+  default: true
+  MD013: false   # line-length
+  MD060: false   # table column/pipe spacing style
+  MD024:
+    siblings_only: true
+globs:
+  - "**/*.md"

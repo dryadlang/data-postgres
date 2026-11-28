@@ -1,0 +1,103 @@
+// @auto-test
+// sslmode against a PostgreSQL server with SSL on. scripts/test.sh runs these
+// when PGTEST_SSL_URL (postgres://user@localhost:port/db, no options) and
+// PGTEST_SSL_ROOTCERT (the CA that issued the server certificate) are set.
+// The server certificate must name "localhost" and not "127.0.0.1", so that
+// verify-ca and verify-full can be told apart.
+
+import { PgDriver } from "../src/postgres";
+import { Data_Open, Data_Scalar } from "@std/data";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// "postgres://user@localhost:port/db" with `host` instead of localhost and
+// the given options.
+function url(host, options) {
+    let base = __getenv("PGTEST_SSL_URL");
+    let n = __string_length(base);
+    let h = __alloc_bytes(n + 1);
+    __string_to_bytes(base, h, 0);
+    let at = 0;
+    while (__buffer_get(h, at) != 64) {
+        at = at + 1;
+    }
+    let colon = at;
+    while (__buffer_get(h, colon) != 58) {
+        colon = colon + 1;
+    }
+    let result = "postgres:" + __bytes_to_string(h, 9, at + 1 - 9) + host + __bytes_to_string(h, colon, n - colon) + "?" + options;
+    __free_bytes(h);
+    return result;
+}
+
+function rootcert() {
+    return "&sslrootcert=" + __getenv("PGTEST_SSL_ROOTCERT");
+}
+
+// Whether the session's connection is encrypted, according to the server.
+function encrypted(target) {
+    let opened = Data_Open(target);
+    if (opened[1] != null) {
+        return opened[1];
+    }
+    let ssl = Data_Scalar(opened[0], "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()");
+    opened[0].dispose();
+    if (ssl[1] != null) {
+        return ssl[1];
+    }
+    return ssl[0];
+}
+
+function test_require_encrypts_without_verifying() {
+    return all([
+        ["require, any host", encrypted(url("127.0.0.1", "sslmode=require")), true],
+        ["disable is plain", encrypted(url("localhost", "sslmode=disable")), false]
+    ]);
+}
+
+function test_verify_full() {
+    return all([
+        ["trusted CA and matching host", encrypted(url("localhost", "sslmode=verify-full" + rootcert())), true],
+        ["host the certificate does not name", encrypted(url("127.0.0.1", "sslmode=verify-full" + rootcert())),
+         "TLS handshake with PostgreSQL failed: TLS handshake failed: certificate verify failed: IP address mismatch"],
+        ["CA not trusted (system store)", encrypted(url("localhost", "sslmode=verify-full")),
+         "TLS handshake with PostgreSQL failed: TLS handshake failed: certificate verify failed: unable to get local issuer certificate"]
+    ]);
+}
+
+function test_verify_ca() {
+    return all([
+        ["chain only: any host", encrypted(url("127.0.0.1", "sslmode=verify-ca" + rootcert())), true],
+        ["still needs a trusted CA", encrypted(url("127.0.0.1", "sslmode=verify-ca")),
+         "TLS handshake with PostgreSQL failed: TLS handshake failed: certificate verify failed: unable to get local issuer certificate"],
+        ["missing root cert file", encrypted(url("localhost", "sslmode=verify-ca&sslrootcert=/nonexistent.pem")),
+         "TLS handshake with PostgreSQL failed: TLS handshake failed: Cannot load CA certificates from /nonexistent.pem"]
+    ]);
+}

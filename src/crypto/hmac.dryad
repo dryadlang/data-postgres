@@ -1,0 +1,168 @@
+// @dryad/data-postgres/crypto/hmac.dryad
+// HMAC-SHA-256 (RFC 2104) and PBKDF2-HMAC-SHA-256 (RFC 8018) in pure Dryad.
+// Byte strings are Dryad strings holding raw bytes. Internal.
+
+import {
+    _PgSha256_Init,
+    _PgSha256_Compress,
+    _PgSha256_Rounds,
+    _PgSha256_Scratch,
+    _PgSha256_Finish,
+    _PgSha256_StateBytes,
+    PgSha256
+} from "./sha256";
+
+// A key prepared for many HMACs: the hash states after the ipad and opad
+// blocks, computed once.
+class _PgHmacKey {
+    constructor(key) {
+        if (__string_length(key) > 64) {
+            key = PgSha256(key);
+        }
+        let n = __string_length(key);
+        let raw = __alloc_bytes(65);
+        let pad = __alloc_bytes(64);
+        let i = 0;
+        while (i < 64) {
+            __buffer_set(raw, i, 0);
+            i = i + 1;
+        }
+        if (n > 0) {
+            __string_to_bytes(key, raw, 0);
+        }
+        let w = _PgSha256_Scratch();
+        i = 0;
+        while (i < 64) {
+            __buffer_set(pad, i, __buffer_get(raw, i) ^ 54);
+            i = i + 1;
+        }
+        this.inner = _PgSha256_Init();
+        _PgSha256_Compress(this.inner, pad, 0, w);
+        i = 0;
+        while (i < 64) {
+            __buffer_set(pad, i, __buffer_get(raw, i) ^ 92);
+            i = i + 1;
+        }
+        this.outer = _PgSha256_Init();
+        _PgSha256_Compress(this.outer, pad, 0, w);
+        __free_bytes(raw);
+        __free_bytes(pad);
+    }
+
+    // HMAC of `message`: 32 raw bytes.
+    sign(message) {
+        let inner = _PgSha256_Finish(_PgHmac_Copy(this.inner), message, 64);
+        return _PgSha256_Finish(_PgHmac_Copy(this.outer), inner, 64);
+    }
+}
+
+function _PgHmac_Copy(state) {
+    return [state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]];
+}
+
+// HMAC-SHA-256(key, message): 32 raw bytes.
+function PgHmacSha256(key, message) {
+    return new _PgHmacKey(key).sign(message);
+}
+
+// XOR of two byte strings of the same length.
+function PgXorBytes(a, b) {
+    let n = __string_length(a);
+    let x = __alloc_bytes(n + 1);
+    let y = __alloc_bytes(n + 1);
+    __string_to_bytes(a, x, 0);
+    __string_to_bytes(b, y, 0);
+    let i = 0;
+    while (i < n) {
+        __buffer_set(x, i, __buffer_get(x, i) ^ __buffer_get(y, i));
+        i = i + 1;
+    }
+    let out = __bytes_to_string(x, 0, n);
+    __free_bytes(x);
+    __free_bytes(y);
+    return out;
+}
+
+// One HMAC over a 32-byte message given as 8 words, with the key's prepared
+// states: the message (after the 64-byte pad block) fits one padded block of
+// 16 words: the 8 message words, 0x80000000, zeros, and the bit length 768.
+// Writes the 8 result words into `out`. `w` is a 64-word scratch array.
+function _PgHmac_SignWords(key, words, out, w) {
+    let inner = _PgHmac_Copy(key.inner);
+    let i = 0;
+    while (i < 8) {
+        w[i] = words[i];
+        i = i + 1;
+    }
+    w[8] = 2147483648;
+    while (i < 15) {
+        i = i + 1;
+        w[i] = 0;
+    }
+    w[15] = 768;
+    _PgSha256_Rounds(inner, w);
+    let outer = _PgHmac_Copy(key.outer);
+    i = 0;
+    while (i < 8) {
+        w[i] = inner[i];
+        i = i + 1;
+    }
+    w[8] = 2147483648;
+    while (i < 15) {
+        i = i + 1;
+        w[i] = 0;
+    }
+    w[15] = 768;
+    _PgSha256_Rounds(outer, w);
+    i = 0;
+    while (i < 8) {
+        out[i] = outer[i];
+        i = i + 1;
+    }
+    return null;
+}
+
+// The 8 big-endian words of a 32-byte string.
+function _PgHmac_Words(bytes32) {
+    let h = __alloc_bytes(33);
+    __string_to_bytes(bytes32, h, 0);
+    let words = [];
+    let i = 0;
+    while (i < 8) {
+        __runtime_array_push(words, (__buffer_get(h, i * 4) << 24) | (__buffer_get(h, i * 4 + 1) << 16) | (__buffer_get(h, i * 4 + 2) << 8) | __buffer_get(h, i * 4 + 3));
+        i = i + 1;
+    }
+    __free_bytes(h);
+    return words;
+}
+
+// PBKDF2-HMAC-SHA-256 with a 32-byte output (one block), as SCRAM uses it.
+// After the first HMAC every block is 32 bytes, so the loop works on words
+// and allocates nothing.
+function PgPbkdf2Sha256(password, salt, iterations) {
+    let key = new _PgHmacKey(password);
+    // INT(1): the block index, 4 bytes big-endian.
+    let one = __alloc_bytes(4);
+    __buffer_set(one, 0, 0);
+    __buffer_set(one, 1, 0);
+    __buffer_set(one, 2, 0);
+    __buffer_set(one, 3, 1);
+    let first = key.sign(salt + __bytes_to_string(one, 0, 4));
+    __free_bytes(one);
+    let u = _PgHmac_Words(first);
+    let acc = [u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]];
+    let next = [0, 0, 0, 0, 0, 0, 0, 0];
+    let w = _PgSha256_Scratch();
+    let i = 1;
+    while (i < iterations) {
+        _PgHmac_SignWords(key, u, next, w);
+        let j = 0;
+        while (j < 8) {
+            u[j] = next[j];
+            acc[j] = acc[j] ^ next[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return _PgSha256_StateBytes(acc);
+}
