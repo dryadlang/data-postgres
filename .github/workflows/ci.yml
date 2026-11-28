@@ -16,9 +16,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The Dryad build must include @std/data. Until it is merged into main,
-  # build from the branch that adds it.
-  DRYAD_REF: ${{ inputs.dryad_ref || 'feat/stdlib-data' }}
+  # The Dryad build must include @std/data (dryadlang/source#31) and TLS
+  # certificate verification (#32): main once both are merged. Before that,
+  # run the workflow by hand with a ref that has both.
+  DRYAD_REF: ${{ inputs.dryad_ref || 'main' }}
 
 jobs:
   test:
@@ -66,9 +67,31 @@ jobs:
           cmake -S dryad-source/src -B dryad-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDRYAD_BUILD_TESTS=OFF -DDRYAD_BUILD_BENCHMARKS=OFF
           cmake --build dryad-build --parallel --target dryad
 
+      - name: Turn on SSL (CA and certificate generated for this run)
+        run: |
+          mkdir -p "$RUNNER_TEMP/pgssl" && cd "$RUNNER_TEMP/pgssl"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -keyout ca.key -out ca.crt -days 1 -subj "/CN=CI Test CA"
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -keyout server.key -out server.csr -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost\n' > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -out server.crt -days 1 -extfile ext.cnf
+          id=${{ job.services.postgres.id }}
+          docker cp server.crt "$id":/var/lib/postgresql/server.crt
+          docker cp server.key "$id":/var/lib/postgresql/server.key
+          docker exec "$id" sh -c 'chown postgres:postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key'
+          for sql in "ALTER SYSTEM SET ssl_cert_file='/var/lib/postgresql/server.crt'" \
+                     "ALTER SYSTEM SET ssl_key_file='/var/lib/postgresql/server.key'" \
+                     "ALTER SYSTEM SET ssl=on" "SELECT pg_reload_conf()"; do
+            docker exec "$id" psql -q -U dryad -d dryad_test -c "$sql"
+          done
+
       - name: Test
         env:
           DRYAD: ${{ github.workspace }}/dryad-build/bin/dryad
           PGTEST_URL: postgres://dryad@127.0.0.1:5432/dryad_test
+          PGTEST_SSL_URL: postgres://dryad@localhost:5432/dryad_test
+          PGTEST_SSL_ROOTCERT: ${{ runner.temp }}/pgssl/ca.crt
           PGPASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: scripts/test.sh

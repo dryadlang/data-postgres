@@ -22,7 +22,8 @@ db.dispose();
 Run scripts that open connections with `dryad --allow-net` (or `DRYAD_ALLOW_NET=1`).
 
 Requires a Dryad build whose stdlib includes `@std/data`
-([dryadlang/source#31](https://github.com/dryadlang/source/pull/31)).
+([dryadlang/source#31](https://github.com/dryadlang/source/pull/31)) and TLS
+certificate verification ([dryadlang/source#32](https://github.com/dryadlang/source/pull/32)).
 
 ## Connection URL
 
@@ -37,15 +38,39 @@ postgres://user[:password]@host[:port]/database[?option=value&...]
 | `host` | `localhost` | |
 | `port` | `5432` | |
 | `database` | the user name | |
-| `sslmode` | `disable` | `require` encrypts the connection with TLS. Like libpq's `require`, it does not verify the certificate (`@std/net` cannot yet), so `verify-ca` and `verify-full` are rejected |
+| `sslmode` | `disable` | See [TLS](#tls) |
+| `sslrootcert` | system CAs | PEM file with the CA certificates that `verify-ca` / `verify-full` trust |
 | `application_name` | `dryad` | Shown in `pg_stat_activity` |
+
+## TLS
+
+`sslmode` has libpq's meanings:
+
+| `sslmode` | Encrypted | Server certificate checked | Protects against |
+|-----------|-----------|----------------------------|------------------|
+| `disable` | no | no | nothing |
+| `require` | yes | no | passive eavesdropping only |
+| `verify-ca` | yes | issued by a trusted CA | eavesdropping, and servers without a certificate from your CA |
+| `verify-full` | yes | issued by a trusted CA and names the host | eavesdropping and impersonation (recommended) |
+
+Trusted CAs are the system's, or the ones in `sslrootcert` (for a private CA or a
+cloud provider's CA bundle):
+
+```text
+postgres://app@db.internal/shop?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem
+```
+
+A certificate problem fails the connection with the reason, for example
+`TLS handshake with PostgreSQL failed: TLS handshake failed: certificate verify
+failed: hostname mismatch`. Unlike libpq, `require` never verifies the certificate,
+even when a root certificate file exists. Use `verify-ca` or `verify-full` for that.
 
 ## Authentication
 
 | Server method | Supported |
 |---------------|-----------|
 | `scram-sha-256` (the default since PostgreSQL 14) | yes |
-| `password` (cleartext) | yes; use only with `sslmode=require` |
+| `password` (cleartext) | yes; use only with `sslmode=verify-full` |
 | `trust` | yes |
 | `md5` | no (deprecated by PostgreSQL); the error says so |
 
@@ -110,12 +135,18 @@ PGTEST_URL=postgres://dryad@127.0.0.1:55432/dryad_test \
 DRYAD=/path/to/dryad scripts/test.sh                       # + server tests
 ```
 
+`tests/ssl_test.dryad` also runs when `PGTEST_SSL_URL` (a server with `ssl=on`,
+reached as `localhost`) and `PGTEST_SSL_ROOTCERT` (the CA that issued its
+certificate) are set. The certificate must name `localhost` but not `127.0.0.1`.
+See `.github/workflows/ci.yml` for how CI generates one.
+
 `tests/unit_test.dryad` checks the crypto against published vectors (SHA-256
 from FIPS 180-4, SCRAM from RFC 7677) and against Python's `hashlib`/`hmac` (HMAC,
-PBKDF2), plus float encoding, placeholder rewriting, URL parsing and protocol
-framing. `tests/server_test.dryad` runs `DataConformance_Run`
+PBKDF2), plus float encoding, placeholder rewriting, URL parsing, sslmode mapping and
+protocol framing. `tests/server_test.dryad` runs `DataConformance_Run`
 and checks types, parameters, transactions, errors and connection failures against
-a real server. CI runs both against PostgreSQL 14 and 17.
+a real server. `tests/ssl_test.dryad` checks each `sslmode` against a server with
+SSL on. CI runs all of them against PostgreSQL 14 and 17.
 
 | Module | Contents |
 |--------|----------|

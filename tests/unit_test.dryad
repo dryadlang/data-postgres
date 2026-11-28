@@ -10,7 +10,7 @@ import { PgFloat_ToFloat8, PgFloat_Read, PgType_Decode, PgType_Encode } from "..
 import { PgWire, PgWire_Message, PgWire_Int32, PgWire_Int16, PgWire_CString, _PgReader } from "../src/protocol/wire";
 import { _PgSql_Rewrite } from "../src/sql";
 import { PgTarget_Parse } from "../src/target";
-import { _PgSession_TagCount } from "../src/session";
+import { _PgSession_TagCount, _PgSession_TlsOptions } from "../src/session";
 import { PgDriver } from "../src/postgres";
 import { IDataDriver, Data_Drivers, Data_Open } from "@std/data";
 import { Buffer_GetActualHandle } from "@std/buffers/buffer";
@@ -233,8 +233,11 @@ function test_target() {
         ["no user", PgTarget_Parse("//db.local/shop")[1], "The postgres URL needs a user: postgres://user@host/database"],
         ["bad port", PgTarget_Parse("//a@h:99999/d")[1], "Invalid port in the postgres URL"],
         ["bad escape", PgTarget_Parse("//a%4@h/d")[1], "Invalid percent-encoding in the postgres URL"],
-        ["verify-full", PgTarget_Parse("//a@h/d?sslmode=verify-full")[1], "sslmode=verify-full is not supported: @std/net TlsStream does not verify certificates yet"],
-        ["bad sslmode", PgTarget_Parse("//a@h/d?sslmode=maybe")[1], "sslmode must be disable or require, got 'maybe'"],
+        ["verify-full", PgTarget_Parse("//a@h/d?sslmode=verify-full")[0].sslmode, "verify-full"],
+        ["verify-ca with root cert", PgTarget_Parse("//a@h/d?sslmode=verify-ca&sslrootcert=%2Fetc%2Fca.pem")[0].sslrootcert, "/etc/ca.pem"],
+        ["no root cert by default", PgTarget_Parse("//a@h/d")[0].sslrootcert, null],
+        ["empty root cert", PgTarget_Parse("//a@h/d?sslrootcert=")[1], "sslrootcert must be a file path"],
+        ["bad sslmode", PgTarget_Parse("//a@h/d?sslmode=maybe")[1], "sslmode must be disable, require, verify-ca or verify-full, got 'maybe'"],
         ["unknown option", PgTarget_Parse("//a@h/d?colour=red")[1], "Unknown option 'colour' in the postgres URL"],
         ["option without value", PgTarget_Parse("//a@h/d?sslmode")[1], "Invalid option 'sslmode' in the postgres URL"]
     ]);
@@ -325,5 +328,23 @@ function test_driver_registration() {
         ["driver", new PgDriver() instanceof IDataDriver, true],
         ["registered by import", Data_Drivers()[1], "postgres"],
         ["bad URL reported by Data_Open", failed[1], "postgres URLs look like postgres://user@host[:port]/database"]
+    ]);
+}
+
+function tlsFor(target) {
+    return _PgSession_TlsOptions(PgTarget_Parse(target)[0]);
+}
+
+function test_sslmode_to_tls_options() {
+    let require = tlsFor("//a@h/d?sslmode=require&sslrootcert=/ca.pem");
+    let verifyCa = tlsFor("//a@h/d?sslmode=verify-ca&sslrootcert=/ca.pem");
+    let verifyFull = tlsFor("//a@h/d?sslmode=verify-full");
+    return all([
+        ["require does not verify", require.verify, false],
+        ["verify-ca verifies", verifyCa.verify, true],
+        ["verify-ca skips the host name", verifyCa.checkHostname, false],
+        ["verify-ca uses the root cert", verifyCa.caFile, "/ca.pem"],
+        ["verify-full checks the host name", verifyFull.checkHostname, true],
+        ["verify-full without root cert uses the system CAs", verifyFull.caFile, null]
     ]);
 }

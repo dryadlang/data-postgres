@@ -4,6 +4,8 @@
 #   DRYAD=/path/to/dryad scripts/test.sh               unit tests only
 #   PGTEST_URL=postgres://user@127.0.0.1:5432/db \
 #   PGPASSWORD=... DRYAD=... scripts/test.sh            unit + server tests
+#   PGTEST_SSL_URL=postgres://user@localhost:5433/db \
+#   PGTEST_SSL_ROOTCERT=/path/ca.crt ...                 + sslmode tests
 #
 # The Dryad binary must come from a build whose stdlib has @std/data.
 set -euo pipefail
@@ -18,6 +20,11 @@ if [[ -n "${PGTEST_URL:-}" ]]; then
     files+=("$root/tests/server_test.dryad")
 else
     echo "PGTEST_URL is not set: skipping tests/server_test.dryad"
+fi
+if [[ -n "${PGTEST_SSL_URL:-}" && -n "${PGTEST_SSL_ROOTCERT:-}" ]]; then
+    files+=("$root/tests/ssl_test.dryad")
+else
+    echo "PGTEST_SSL_URL/PGTEST_SSL_ROOTCERT are not set: skipping tests/ssl_test.dryad"
 fi
 
 failures=0

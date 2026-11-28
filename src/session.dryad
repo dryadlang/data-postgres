@@ -16,7 +16,7 @@ import {
 } from "@std/core/exceptions";
 import { IDataSession, IDataTransaction, ArrayRowCursor } from "@std/data";
 import { TcpClient_Connect } from "@std/net/tcp_client";
-import { TlsStream_Connect, TlsStream_IsAvailable } from "@std/net/tls_stream";
+import { TlsStream_Connect, TlsStream_IsAvailable, TlsOptions } from "@std/net/tls_stream";
 import {
     PgWire,
     PgWire_Message,
@@ -59,6 +59,21 @@ function _PgSession_Format(message, code, detail) {
         text = text + " (SQLSTATE " + code + ")";
     }
     return text;
+}
+
+// How sslmode translates to certificate checks (libpq's meanings):
+// require encrypts without authenticating the server; verify-ca checks the
+// chain; verify-full checks the chain and the host name. sslrootcert, when
+// given, replaces the system's CAs for the checks.
+function _PgSession_TlsOptions(config) {
+    let options = new TlsOptions();
+    if (config.sslmode == "require") {
+        options.verify = false;
+        return options;
+    }
+    options.checkHostname = config.sslmode == "verify-full";
+    options.caFile = config.sslrootcert;
+    return options;
 }
 
 // The affected-row count in a CommandComplete tag ("INSERT 0 3",
@@ -119,7 +134,7 @@ class PgSession implements IDataSession {
         }
         this._client = client;
         this._wire = new PgWire(client.getStream());
-        if (config.sslmode == "require") {
+        if (config.sslmode != "disable") {
             let err = this._startTls();
             if (err != null) {
                 this._close();
@@ -145,7 +160,7 @@ class PgSession implements IDataSession {
     // SSLRequest, then TLS over the same socket.
     _startTls() {
         if (!TlsStream_IsAvailable()) {
-            return NetworkException("sslmode=require needs a Dryad build with TLS support");
+            return NetworkException("sslmode=" + this._config.sslmode + " needs a Dryad build with TLS support");
         }
         let err = this._wire.send(PgWire_Message("", PgWire_Int32(80877103)));
         if (err != null) {
@@ -156,9 +171,9 @@ class PgSession implements IDataSession {
             return answer[1];
         }
         if (answer[0] != 83) {
-            return NetworkException("The PostgreSQL server does not accept SSL connections (sslmode=require)");
+            return NetworkException("The PostgreSQL server does not accept SSL connections (sslmode=" + this._config.sslmode + ")");
         }
-        let tls = TlsStream_Connect(this._client._socket._fd, this._config.host);
+        let tls = TlsStream_Connect(this._client._socket._fd, this._config.host, _PgSession_TlsOptions(this._config));
         if (__runtime_value_kind(tls) == "string") {
             return NetworkException("TLS handshake with PostgreSQL failed: " + tls);
         }

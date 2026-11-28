@@ -1,7 +1,13 @@
 // @dryad/data-postgres/target.dryad
 // Parses the target of a "postgres:" URL. Internal.
 //
-//   //user[:password]@host[:port]/database[?sslmode=disable|require&application_name=x]
+//   //user[:password]@host[:port]/database[?sslmode=...&sslrootcert=path&application_name=x]
+//
+// sslmode follows libpq: disable (plain TCP), require (TLS, server not
+// verified), verify-ca (TLS, certificate must chain to a trusted CA),
+// verify-full (verify-ca, and the certificate must name the host).
+// sslrootcert is a PEM file with the CAs to trust; without it, verify-ca and
+// verify-full use the system's trusted CAs.
 //
 // User, password and database may be percent-encoded (%40 for @). Without a
 // password in the URL, the PGPASSWORD environment variable is used, as libpq
@@ -18,6 +24,7 @@ class PgConfig {
         this.port = 5432;
         this.database = "";
         this.sslmode = "disable";
+        this.sslrootcert = null;
         this.applicationName = "dryad";
     }
 }
@@ -113,14 +120,19 @@ function _PgTarget_Option(config, pair) {
         return value[1];
     }
     if (name == "sslmode") {
-        if (value[0] == "disable" || value[0] == "require") {
-            config.sslmode = value[0];
+        let mode = value[0];
+        if (mode == "disable" || mode == "require" || mode == "verify-ca" || mode == "verify-full") {
+            config.sslmode = mode;
             return null;
         }
-        if (value[0] == "verify-ca" || value[0] == "verify-full") {
-            return ArgumentException("sslmode=" + value[0] + " is not supported: @std/net TlsStream does not verify certificates yet");
+        return ArgumentException("sslmode must be disable, require, verify-ca or verify-full, got '" + mode + "'");
+    }
+    if (name == "sslrootcert") {
+        if (value[0] == "") {
+            return ArgumentException("sslrootcert must be a file path");
         }
-        return ArgumentException("sslmode must be disable or require, got '" + value[0] + "'");
+        config.sslrootcert = value[0];
+        return null;
     }
     if (name == "application_name") {
         config.applicationName = value[0];
