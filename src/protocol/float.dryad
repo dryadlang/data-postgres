@@ -1,0 +1,143 @@
+// @dryad/data-postgres/protocol/float.dryad
+// IEEE 754 binary64/binary32 encoding in pure Dryad. Internal.
+//
+// float4 and float8 travel in binary so that every value round-trips
+// exactly; text would go through decimal formatting and parsing.
+
+import { PgWire_Int32 } from "./wire";
+
+// 2^(2^k) and 2^-(2^k) for k = 0..9: any power of two is a product of at most
+// ten of them (plus repeats of 2^512), and each product is exact.
+function _PgFloat_Powers(base) {
+    let powers = [];
+    let p = base;
+    let k = 0;
+    while (k < 10) {
+        __runtime_array_push(powers, p);
+        p = p * p;
+        k = k + 1;
+    }
+    return powers;
+}
+
+let _PgFloat_Up = _PgFloat_Powers(2.0);
+let _PgFloat_Down = _PgFloat_Powers(0.5);
+// 2^512 squared overflows to infinity.
+let _PgFloat_Inf = _PgFloat_Up[9] * _PgFloat_Up[9];
+
+// value * 2^n, exactly whenever the result is representable.
+function _PgFloat_Scale(value, n) {
+    let table = _PgFloat_Up;
+    if (n < 0) {
+        table = _PgFloat_Down;
+        n = 0 - n;
+    }
+    while (n >= 512) {
+        value = value * table[9];
+        n = n - 512;
+    }
+    let k = 0;
+    while (n > 0) {
+        if ((n & 1) == 1) {
+            value = value * table[k];
+        }
+        n = n >> 1;
+        k = k + 1;
+    }
+    return value;
+}
+
+// [m, e] with a = m * 2^e and 1 <= m < 2, for a finite a > 0. Ten steps
+// at most (two more for subnormals), instead of one halving per exponent.
+function _PgFloat_Normalize(a) {
+    let e = 0;
+    let k = 9;
+    while (k >= 0) {
+        if (a >= _PgFloat_Up[k]) {
+            a = a * _PgFloat_Down[k];
+            e = e + (1 << k);
+        }
+        k = k - 1;
+    }
+    while (a < _PgFloat_Down[9]) {
+        a = a * _PgFloat_Up[9];
+        e = e - 512;
+    }
+    k = 8;
+    while (k >= 0) {
+        if (a < _PgFloat_Down[k]) {
+            a = a * _PgFloat_Up[k];
+            e = e - (1 << k);
+        }
+        k = k - 1;
+    }
+    if (a < 1.0) {
+        a = a * 2.0;
+        e = e - 1;
+    }
+    return [a, e];
+}
+
+function _PgFloat_Words(high, low) {
+    return PgWire_Int32(high) + PgWire_Int32(low);
+}
+
+// The 8-byte big-endian IEEE 754 encoding of a float.
+function PgFloat_ToFloat8(x) {
+    if (x != x) {
+        return _PgFloat_Words(2146959360, 0);
+    }
+    let sign = 0;
+    let a = x;
+    if (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)) {
+        sign = 1 << 31;
+        a = 0.0 - x;
+    }
+    if (a == _PgFloat_Inf) {
+        return _PgFloat_Words(sign | 2146435072, 0);
+    }
+    if (a == 0.0) {
+        return _PgFloat_Words(sign, 0);
+    }
+    let normal = _PgFloat_Normalize(a);
+    let m = normal[0];
+    let e = normal[1];
+    if (e < 0 - 1022) {
+        // Subnormal: exponent field 0, mantissa a / 2^-1074.
+        let mantissa = __float_to_int(_PgFloat_Scale(m, e + 1074));
+        return _PgFloat_Words(sign | (mantissa >> 32), mantissa & 4294967295);
+    }
+    let mantissa = __float_to_int((m - 1.0) * 4503599627370496.0);
+    return _PgFloat_Words(sign | ((e + 1023) << 20) | (mantissa >> 32), mantissa & 4294967295);
+}
+
+// The value of IEEE 754 fields, for a format with `mantissaBits` and
+// exponent `bias` (all-ones exponent: `maxExponent`).
+function _PgFloat_FromFields(negative, exponent, mantissa, maxExponent, mantissaBits, bias) {
+    let value = 0.0;
+    if (exponent == maxExponent) {
+        if (mantissa != 0) {
+            return _PgFloat_Inf - _PgFloat_Inf;
+        }
+        value = _PgFloat_Inf;
+    } else if (exponent == 0) {
+        value = _PgFloat_Scale(__int_to_float(mantissa), 1 - bias - mantissaBits);
+    } else {
+        value = _PgFloat_Scale(__int_to_float(mantissa + (1 << mantissaBits)), exponent - bias - mantissaBits);
+    }
+    if (negative) {
+        return 0.0 - value;
+    }
+    return value;
+}
+
+// Decodes a float8 (length 8) or float4 (length 4) from a reader.
+function PgFloat_Read(reader, length) {
+    if (length == 8) {
+        let high = reader.int32() & 4294967295;
+        let low = reader.int32() & 4294967295;
+        return _PgFloat_FromFields(high >> 31 == 1, (high >> 20) & 2047, ((high & 1048575) << 32) | low, 2047, 52, 1023);
+    }
+    let bits = reader.int32() & 4294967295;
+    return _PgFloat_FromFields(bits >> 31 == 1, (bits >> 23) & 255, bits & 8388607, 255, 23, 127);
+}

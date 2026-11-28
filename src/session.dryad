@@ -24,7 +24,7 @@ import {
     PgWire_Int16,
     PgWire_CString
 } from "./protocol/wire";
-import { PgType_Decode, PgType_Encode, PgType_IsBinary } from "./protocol/types";
+import { PgType_Decoder, PgType_Encode, PgType_ResultFormat } from "./protocol/types";
 import { PgScramClient, PgScram_Nonce } from "./auth/scram";
 import { _PgSql_Rewrite } from "./sql";
 
@@ -104,6 +104,7 @@ class _PgResult {
         this.error = null;
         this.columns = [];
         this.types = [];
+        this.decoders = [];
         this.rows = [];
         this.hasRows = false;
         this.affected = 0;
@@ -310,7 +311,9 @@ class PgSession implements IDataSession {
                     __runtime_array_push(state.columns, reader.cstring());
                     reader.int32();
                     reader.int16();
-                    __runtime_array_push(state.types, reader.int32());
+                    let oid = reader.int32();
+                __runtime_array_push(state.types, oid);
+                __runtime_array_push(state.decoders, PgType_Decoder(oid));
                     reader.int16();
                     reader.int32();
                     reader.int16();
@@ -328,7 +331,8 @@ class PgSession implements IDataSession {
                     if (length < 0) {
                         __runtime_array_push(row, null);
                     } else {
-                        __runtime_array_push(row, PgType_Decode(state.types[i], reader, length));
+                        let decode = state.decoders[i];
+                        __runtime_array_push(row, decode(reader, length));
                     }
                     i = i + 1;
                 }
@@ -365,10 +369,10 @@ class PgSession implements IDataSession {
         let i = 0;
         while (i < count) {
             let parameter = PgType_Encode(params[i], i + 1);
-            if (parameter[3] != null) {
-                return [null, ArgumentException(parameter[3])];
+            if (parameter[1] != null) {
+                return [null, ArgumentException(parameter[1])];
             }
-            __runtime_array_push(encoded, parameter);
+            __runtime_array_push(encoded, parameter[0]);
             i = i + 1;
         }
         let rewritten = _PgSql_Rewrite(sql);
@@ -380,7 +384,7 @@ class PgSession implements IDataSession {
         let types = "";
         i = 0;
         while (i < count) {
-            types = types + PgWire_Int32(encoded[i][0]);
+            types = types + PgWire_Int32(encoded[i].oid);
             i = i + 1;
         }
         let parse = PgWire_Message("P", PgWire_CString("") + PgWire_CString(rewritten[0]) + PgWire_Int16(count) + types);
@@ -410,11 +414,11 @@ class PgSession implements IDataSession {
         let values = PgWire_Int16(count);
         i = 0;
         while (i < count) {
-            formats = formats + PgWire_Int16(encoded[i][1]);
-            if (encoded[i][2] == null) {
+            formats = formats + PgWire_Int16(encoded[i].format);
+            if (encoded[i].bytes == null) {
                 values = values + PgWire_Int32(0 - 1);
             } else {
-                values = values + PgWire_Int32(__string_length(encoded[i][2])) + encoded[i][2];
+                values = values + PgWire_Int32(__string_length(encoded[i].bytes)) + encoded[i].bytes;
             }
             i = i + 1;
         }
@@ -422,11 +426,7 @@ class PgSession implements IDataSession {
         let resultFormats = PgWire_Int16(columnCount);
         i = 0;
         while (i < columnCount) {
-            if (PgType_IsBinary(described.types[i])) {
-                resultFormats = resultFormats + PgWire_Int16(1);
-            } else {
-                resultFormats = resultFormats + PgWire_Int16(0);
-            }
+            resultFormats = resultFormats + PgWire_Int16(PgType_ResultFormat(described.types[i]));
             i = i + 1;
         }
         let bind = PgWire_Message("B", PgWire_CString("") + PgWire_CString("") + formats + values + resultFormats);
@@ -439,6 +439,7 @@ class PgSession implements IDataSession {
         let result = this._state();
         result.columns = described.columns;
         result.types = described.types;
+        result.decoders = described.decoders;
         result.hasRows = described.hasRows;
         err = this._drain(result);
         if (err != null) {

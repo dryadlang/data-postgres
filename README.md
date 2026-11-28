@@ -155,7 +155,8 @@ SSL on. CI runs all of them against PostgreSQL 14 and 17.
 | `src/target.dryad` | URL parsing |
 | `src/sql.dryad` | `?` to `$n` |
 | `src/protocol/wire.dryad` | Message framing over the stream |
-| `src/protocol/types.dryad` | Value mapping, IEEE 754 encoding |
+| `src/protocol/types.dryad` | Value mapping: encoder table by Dryad kind, decoder table by type OID |
+| `src/protocol/float.dryad` | IEEE 754 float4/float8 encoding |
 | `src/auth/scram.dryad` | SCRAM-SHA-256 client |
 | `src/crypto/` | SHA-256, HMAC-SHA-256, PBKDF2, base64 |
 
