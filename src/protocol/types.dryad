@@ -92,7 +92,12 @@ function _PgType_DecodeBool(reader, length) {
     return reader.bytes(length) == "t";
 }
 
+// Parsed in place; Text_ParseInt only for 19-20 character values.
 function _PgType_DecodeInteger(reader, length) {
+    let value = reader.decimal(length);
+    if (value != null) {
+        return value;
+    }
     let text = reader.bytes(length);
     let parsed = Text_ParseInt(text, 10);
     if (parsed[1] != null) {

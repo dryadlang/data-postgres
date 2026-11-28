@@ -7,7 +7,6 @@
 // (-- and /* */). SQL that already uses $n placeholders is left as written,
 // so `?` stays available for jsonb operators (`?`, `?|`, `?&`).
 
-import { Text_Join } from "@std/text";
 
 let _PgSql_Quote = 39;
 let _PgSql_DoubleQuote = 34;
@@ -186,12 +185,19 @@ let _PgSql_ByByte = _PgSql_Handlers();
 // nothing is rewritten and the count is 0).
 function _PgSql_Rewrite(sql) {
     let s = new _PgSqlScanner(sql);
-    while (s.pos < s.n) {
-        let handler = _PgSql_ByByte[__buffer_get(s.bytes, s.pos)];
+    let bytes = s.bytes;
+    let n = s.n;
+    let table = _PgSql_ByByte;
+    let pos = 0;
+    while (pos < n) {
+        // Ordinary bytes stay in this loop; a handler moves s.pos.
+        let handler = table[__buffer_get(bytes, pos)];
         if (handler == null) {
-            s.pos = s.pos + 1;
+            pos = pos + 1;
         } else {
+            s.pos = pos;
             handler(s);
+            pos = s.pos;
         }
     }
     let count = __runtime_array_length(s.marks);
@@ -199,17 +205,16 @@ function _PgSql_Rewrite(sql) {
         s.dispose();
         return [sql, 0, s.dollar];
     }
-    let parts = [];
+    let out = "";
     let start = 0;
     let k = 0;
     while (k < count) {
         let mark = s.marks[k];
-        __runtime_array_push(parts, s.text(start, mark - start));
-        __runtime_array_push(parts, "$" + __int_to_string(k + 1));
+        out = out + s.text(start, mark - start) + "$" + __int_to_string(k + 1);
         start = mark + 1;
         k = k + 1;
     }
-    __runtime_array_push(parts, s.text(start, s.n - start));
+    out = out + s.text(start, n - start);
     s.dispose();
-    return [Text_Join(parts, "")[0], count, false];
+    return [out, count, false];
 }
