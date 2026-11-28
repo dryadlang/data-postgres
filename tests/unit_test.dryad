@@ -6,7 +6,8 @@ import { PgSha256 } from "../src/crypto/sha256";
 import { PgHmacSha256, PgPbkdf2Sha256, PgXorBytes } from "../src/crypto/hmac";
 import { PgBase64Encode, PgBase64Decode } from "../src/crypto/base64";
 import { PgScramClient, PgScram_Nonce } from "../src/auth/scram";
-import { PgFloat_ToFloat8, PgFloat_Read, PgType_Decode, PgType_Encode } from "../src/protocol/types";
+import { PgFloat_ToFloat8, PgFloat_Read } from "../src/protocol/float";
+import { PgType_Decode, PgType_Encode, PgType_ResultFormat } from "../src/protocol/types";
 import { PgWire, PgWire_Message, PgWire_Int32, PgWire_Int16, PgWire_CString, _PgReader } from "../src/protocol/wire";
 import { _PgSql_Rewrite } from "../src/sql";
 import { PgTarget_Parse } from "../src/target";
@@ -188,12 +189,16 @@ function test_value_mapping() {
         ["int8 min", min, 0 - 9223372036854775807 - 1],
         ["numeric stays text", numeric, "-9223"],
         ["float4", single, 1.5],
-        ["encode int", PgType_Encode(42, 1)[2], "42"],
-        ["encode bool", PgType_Encode(false, 1)[2], "false"],
-        ["encode null", PgType_Encode(null, 1)[2], null],
-        ["encode float is binary", PgType_Encode(1.0, 1)[1], 1],
-        ["encode text type unknown", PgType_Encode("x", 1)[0], 0],
-        ["encode array", PgType_Encode([1], 3)[3], "Parameter 3 has unsupported type array"]
+        ["encode int", PgType_Encode(42, 1)[0].bytes, "42"],
+        ["encode int type", PgType_Encode(42, 1)[0].oid, 20],
+        ["encode bool", PgType_Encode(false, 1)[0].bytes, "false"],
+        ["encode null", PgType_Encode(null, 1)[0].bytes, null],
+        ["encode float is binary", PgType_Encode(1.0, 1)[0].format, 1],
+        ["encode text type unknown", PgType_Encode("x", 1)[0].oid, 0],
+        ["encode array", PgType_Encode([1], 3)[1], "Parameter 3 has unsupported type array"],
+        ["float8 results in binary", PgType_ResultFormat(701), 1],
+        ["float4 results in binary", PgType_ResultFormat(700), 1],
+        ["numeric results in text", PgType_ResultFormat(1700), 0]
     ]);
 }
 
