@@ -1,0 +1,236 @@
+// @dryad/data-postgres/protocol/wire.dryad
+// PostgreSQL frontend/backend protocol 3.0: framing over a stream. Internal.
+//
+// Outgoing messages are built as byte strings. Incoming bytes collect in a raw
+// buffer, and readMessage() returns one complete message at a time as a
+// _PgReader over that buffer (valid until the next readMessage()).
+
+import { Buffer_New, Buffer_FromPtr, Buffer_Dispose, Buffer_GetActualHandle } from "@std/buffers/buffer";
+import { NetworkException } from "@std/core/exceptions";
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+function _PgWire_Bytes(values) {
+    let n = __runtime_array_length(values);
+    let h = __alloc_bytes(n + 1);
+    let i = 0;
+    while (i < n) {
+        __buffer_set(h, i, values[i] & 255);
+        i = i + 1;
+    }
+    let text = __bytes_to_string(h, 0, n);
+    __free_bytes(h);
+    return text;
+}
+
+function PgWire_Int32(n) {
+    return _PgWire_Bytes([n >> 24, n >> 16, n >> 8, n]);
+}
+
+function PgWire_Int16(n) {
+    return _PgWire_Bytes([n >> 8, n]);
+}
+
+function PgWire_Byte(n) {
+    return _PgWire_Bytes([n]);
+}
+
+// A NUL-terminated string.
+function PgWire_CString(text) {
+    return text + _PgWire_Bytes([0]);
+}
+
+// A message: type byte (a one-character string, or "" for the startup
+// messages that have none), Int32 length including itself, payload.
+function PgWire_Message(type, payload) {
+    return type + PgWire_Int32(__string_length(payload) + 4) + payload;
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+// Reads fields of one message in place.
+class _PgReader {
+    constructor(handle, offset, length) {
+        this._h = handle;
+        this.pos = offset;
+        this.end = offset + length;
+    }
+
+    remaining() {
+        return this.end - this.pos;
+    }
+
+    byte() {
+        let b = __buffer_get(this._h, this.pos);
+        this.pos = this.pos + 1;
+        return b;
+    }
+
+    int16() {
+        let v = (__buffer_get(this._h, this.pos) << 8) | __buffer_get(this._h, this.pos + 1);
+        this.pos = this.pos + 2;
+        if (v >= 32768) {
+            v = v - 65536;
+        }
+        return v;
+    }
+
+    int32() {
+        let p = this.pos;
+        let v = (__buffer_get(this._h, p) << 24) | (__buffer_get(this._h, p + 1) << 16) | (__buffer_get(this._h, p + 2) << 8) | __buffer_get(this._h, p + 3);
+        this.pos = p + 4;
+        if (v >= 2147483648) {
+            v = v - 4294967296;
+        }
+        return v;
+    }
+
+    bytes(count) {
+        let text = __bytes_to_string(this._h, this.pos, count);
+        this.pos = this.pos + count;
+        return text;
+    }
+
+    // A NUL-terminated string (without the NUL).
+    cstring() {
+        let start = this.pos;
+        while (this.pos < this.end && __buffer_get(this._h, this.pos) != 0) {
+            this.pos = this.pos + 1;
+        }
+        let text = __bytes_to_string(this._h, start, this.pos - start);
+        this.pos = this.pos + 1;
+        return text;
+    }
+
+    rest() {
+        return this.bytes(this.end - this.pos);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The connection's byte stream
+// ---------------------------------------------------------------------------
+
+let _PgWire_Chunk = 16384;
+
+class PgWire {
+    // `stream`: an @std/io Stream (NetworkStream or TlsStream).
+    constructor(stream) {
+        this.stream = stream;
+        this._capacity = 65536;
+        this._inbox = __alloc_bytes(this._capacity);
+        this._start = 0;
+        this._end = 0;
+        this._chunk = Buffer_New(_PgWire_Chunk);
+        this._message = null;
+    }
+
+    // Writes a byte string. Returns null or an error.
+    send(bytes) {
+        let n = __string_length(bytes);
+        if (n == 0) {
+            return null;
+        }
+        let h = __alloc_bytes(n);
+        __string_to_bytes(bytes, h, 0);
+        let buffer = Buffer_FromPtr(h, n, false);
+        let written = this.stream.write(buffer, 0, n);
+        __free_bytes(h);
+        if (__runtime_value_kind(written) != "integer" || written != n) {
+            return NetworkException("Lost the connection to the PostgreSQL server (write failed)");
+        }
+        return null;
+    }
+
+    // Makes room for `extra` more bytes after _end.
+    _reserve(extra) {
+        if (this._end + extra <= this._capacity) {
+            return null;
+        }
+        let used = this._end - this._start;
+        let capacity = this._capacity;
+        while (used + extra > capacity) {
+            capacity = capacity * 2;
+        }
+        let fresh = __alloc_bytes(capacity);
+        if (used > 0) {
+            __string_to_bytes(__bytes_to_string(this._inbox, this._start, used), fresh, 0);
+        }
+        __free_bytes(this._inbox);
+        this._inbox = fresh;
+        this._capacity = capacity;
+        this._start = 0;
+        this._end = used;
+        return null;
+    }
+
+    // Reads more bytes from the stream. Returns null or an error.
+    _fill() {
+        let read = this.stream.read(this._chunk, 0, _PgWire_Chunk);
+        if (__runtime_value_kind(read) != "integer" || read < 0) {
+            return NetworkException("Lost the connection to the PostgreSQL server (read failed)");
+        }
+        if (read == 0) {
+            return NetworkException("The PostgreSQL server closed the connection");
+        }
+        this._reserve(read);
+        __string_to_bytes(__bytes_to_string(Buffer_GetActualHandle(this._chunk), 0, read), this._inbox, this._end);
+        this._end = this._end + read;
+        return null;
+    }
+
+    // Reads exactly one byte (the reply to SSLRequest). Returns [byte, error].
+    readByte() {
+        while (this._end - this._start < 1) {
+            let err = this._fill();
+            if (err != null) {
+                return [0, err];
+            }
+        }
+        let b = __buffer_get(this._inbox, this._start);
+        this._start = this._start + 1;
+        return [b, null];
+    }
+
+    // The next message: [type (one-character string), reader, error].
+    readMessage() {
+        if (this._start == this._end) {
+            this._start = 0;
+            this._end = 0;
+        }
+        while (this._end - this._start < 5) {
+            let err = this._fill();
+            if (err != null) {
+                return ["", null, err];
+            }
+        }
+        let header = new _PgReader(this._inbox, this._start, 5);
+        let type = header.bytes(1);
+        let length = header.int32();
+        if (length < 4) {
+            return ["", null, NetworkException("Invalid message length from the PostgreSQL server")];
+        }
+        while (this._end - this._start < 1 + length) {
+            let err = this._fill();
+            if (err != null) {
+                return ["", null, err];
+            }
+        }
+        let reader = new _PgReader(this._inbox, this._start + 5, length - 4);
+        this._start = this._start + 1 + length;
+        return [type, reader, null];
+    }
+
+    dispose() {
+        if (this._inbox != null) {
+            __free_bytes(this._inbox);
+            this._inbox = null;
+            Buffer_Dispose(this._chunk);
+        }
+        return null;
+    }
+}

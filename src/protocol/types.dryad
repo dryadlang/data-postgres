@@ -1,0 +1,191 @@
+// @dryad/data-postgres/protocol/types.dryad
+// Mapping between PostgreSQL values and Dryad values. Internal.
+//
+// Parameters and results travel in text format, except float4/float8, which
+// travel in binary (IEEE 754) so that every float round-trips exactly.
+
+import { Text_ParseInt } from "@std/text";
+import { PgWire_Int32 } from "./wire";
+
+// Type OIDs (pg_type.oid) used here.
+let PgOid_Bool = 16;
+let PgOid_Int8 = 20;
+let PgOid_Int2 = 21;
+let PgOid_Int4 = 23;
+let PgOid_Oid = 26;
+let PgOid_Float4 = 700;
+let PgOid_Float8 = 701;
+let PgOid_Unknown = 0;
+
+// 2^(2^k) for k = 0..9, and their inverses: scaling by any power of two in
+// at most 10 exact multiplications.
+let _PgFloat_Up = null;
+let _PgFloat_Down = null;
+let _PgFloat_Inf = null;
+
+function _PgFloat_Tables() {
+    if (_PgFloat_Up != null) {
+        return null;
+    }
+    _PgFloat_Up = [];
+    _PgFloat_Down = [];
+    let p = 2.0;
+    let k = 0;
+    while (k < 10) {
+        __runtime_array_push(_PgFloat_Up, p);
+        __runtime_array_push(_PgFloat_Down, 1.0 / p);
+        p = p * p;
+        k = k + 1;
+    }
+    // 2^512 squared overflows to infinity.
+    _PgFloat_Inf = p;
+    return null;
+}
+
+// value * 2^n, exactly whenever the result is representable.
+function _PgFloat_Scale(value, n) {
+    _PgFloat_Tables();
+    let table = _PgFloat_Up;
+    if (n < 0) {
+        table = _PgFloat_Down;
+        n = 0 - n;
+    }
+    while (n >= 512) {
+        value = value * table[9];
+        n = n - 512;
+    }
+    let k = 0;
+    while (n > 0) {
+        if ((n & 1) == 1) {
+            value = value * table[k];
+        }
+        n = n >> 1;
+        k = k + 1;
+    }
+    return value;
+}
+
+function _PgFloat_Bytes(words) {
+    return PgWire_Int32(words[0]) + PgWire_Int32(words[1]);
+}
+
+// The 8-byte big-endian IEEE 754 encoding of a float.
+function PgFloat_ToFloat8(x) {
+    _PgFloat_Tables();
+    if (x != x) {
+        return _PgFloat_Bytes([2146959360, 0]);
+    }
+    let sign = 0;
+    let a = x;
+    if (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)) {
+        sign = 1;
+        a = 0.0 - x;
+    }
+    if (a == _PgFloat_Inf) {
+        return _PgFloat_Bytes([(sign << 31) | 2146435072, 0]);
+    }
+    if (a == 0.0) {
+        return _PgFloat_Bytes([sign << 31, 0]);
+    }
+    // a = m * 2^e with 1 <= m < 2.
+    let e = 0;
+    while (a >= 2.0) {
+        a = a / 2.0;
+        e = e + 1;
+    }
+    while (a < 1.0) {
+        a = a * 2.0;
+        e = e - 1;
+    }
+    let exponent = 0;
+    let mantissa = 0;
+    if (e < 0 - 1022) {
+        mantissa = __float_to_int(_PgFloat_Scale(a, e + 1074));
+    } else {
+        exponent = e + 1023;
+        mantissa = __float_to_int((a - 1.0) * 4503599627370496.0);
+    }
+    let high = (sign << 31) | (exponent << 20) | (mantissa >> 32);
+    return _PgFloat_Bytes([high, mantissa & 4294967295]);
+}
+
+// The float encoded by IEEE 754 bits: `exponent` and `mantissa` fields of a
+// format with `mantissaBits` and exponent `bias`.
+function _PgFloat_FromFields(sign, exponent, mantissa, maxExponent, mantissaBits, bias) {
+    _PgFloat_Tables();
+    let value = 0.0;
+    if (exponent == maxExponent) {
+        if (mantissa != 0) {
+            return _PgFloat_Inf - _PgFloat_Inf;
+        }
+        value = _PgFloat_Inf;
+    } else if (exponent == 0) {
+        value = _PgFloat_Scale(__int_to_float(mantissa), 1 - bias - mantissaBits);
+    } else {
+        value = _PgFloat_Scale(__int_to_float(mantissa + (1 << mantissaBits)), exponent - bias - mantissaBits);
+    }
+    if (sign == 1) {
+        return 0.0 - value;
+    }
+    return value;
+}
+
+// Decodes float8 (8 bytes) or float4 (4 bytes) from a reader.
+function PgFloat_Read(reader, length) {
+    if (length == 8) {
+        let high = reader.int32() & 4294967295;
+        let low = reader.int32() & 4294967295;
+        let mantissa = ((high & 1048575) << 32) | low;
+        return _PgFloat_FromFields(high >> 31, (high >> 20) & 2047, mantissa, 2047, 52, 1023);
+    }
+    let bits = reader.int32() & 4294967295;
+    return _PgFloat_FromFields(bits >> 31, (bits >> 23) & 255, bits & 8388607, 255, 23, 127);
+}
+
+// Whether results of this type are requested in binary format.
+function PgType_IsBinary(oid) {
+    return oid == PgOid_Float4 || oid == PgOid_Float8;
+}
+
+// A column value from `length` bytes of the reader. Returns the Dryad value.
+function PgType_Decode(oid, reader, length) {
+    if (PgType_IsBinary(oid)) {
+        return PgFloat_Read(reader, length);
+    }
+    let text = reader.bytes(length);
+    if (oid == PgOid_Bool) {
+        return text == "t";
+    }
+    if (oid == PgOid_Int8 || oid == PgOid_Int2 || oid == PgOid_Int4 || oid == PgOid_Oid) {
+        let parsed = Text_ParseInt(text, 10);
+        if (parsed[1] == null) {
+            return parsed[0];
+        }
+    }
+    // numeric, text, dates, json, uuid...: their text form.
+    return text;
+}
+
+// A parameter: [oid, format (0 text, 1 binary), bytes or null, error].
+function PgType_Encode(value, position) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "null") {
+        return [PgOid_Unknown, 0, null, null];
+    }
+    if (kind == "integer") {
+        return [PgOid_Int8, 0, __int_to_string(value), null];
+    }
+    if (kind == "float") {
+        return [PgOid_Float8, 1, PgFloat_ToFloat8(value), null];
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return [PgOid_Bool, 0, "true", null];
+        }
+        return [PgOid_Bool, 0, "false", null];
+    }
+    if (kind == "string") {
+        return [PgOid_Unknown, 0, value, null];
+    }
+    return [0, 0, null, "Parameter " + __int_to_string(position) + " has unsupported type " + kind];
+}

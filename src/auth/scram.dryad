@@ -1,0 +1,136 @@
+// @dryad/data-postgres/auth/scram.dryad
+// SCRAM-SHA-256 client (RFC 5802, RFC 7677) as PostgreSQL uses it. Internal.
+//
+// PostgreSQL takes the user from the startup message, so the SCRAM user name
+// is sent empty ("n="). Passwords are used as given (no SASLprep), which is
+// exact for ASCII passwords.
+//
+// Deriving the salted password costs `iterations` HMAC pairs (4096 by
+// default, about 6 s in the interpreter). The result is cached per process by
+// (password, salt, iterations), so only the first connection pays it.
+
+import { PgSha256 } from "../crypto/sha256";
+import { PgHmacSha256, PgXorBytes, PgPbkdf2Sha256 } from "../crypto/hmac";
+import { PgBase64Encode, PgBase64Decode } from "../crypto/base64";
+import { Text_ParseInt } from "@std/text";
+
+let _PgScram_Cache = __runtime_create_object();
+
+function _PgScram_SaltedPassword(password, salt, iterations) {
+    let key = PgBase64Encode(password) + ":" + PgBase64Encode(salt) + ":" + __int_to_string(iterations);
+    let cached = __runtime_object_get(_PgScram_Cache, key);
+    if (cached != null) {
+        return cached;
+    }
+    let salted = PgPbkdf2Sha256(password, salt, iterations);
+    __runtime_object_set(_PgScram_Cache, key, salted);
+    return salted;
+}
+
+// `count` random bytes from the operating system, or null.
+function _PgScram_RandomBytes(count) {
+    let fd = __open_read("/dev/urandom");
+    if (fd < 0) {
+        return null;
+    }
+    let bytes = __read(fd, count);
+    __close(fd);
+    if (__runtime_value_kind(bytes) != "string" || __string_length(bytes) != count) {
+        return null;
+    }
+    return bytes;
+}
+
+// A fresh client nonce (24 base64 characters), or null.
+function PgScram_Nonce() {
+    let bytes = _PgScram_RandomBytes(18);
+    if (bytes == null) {
+        return null;
+    }
+    return PgBase64Encode(bytes);
+}
+
+// The value of attribute `name` ("r", "s", "i", "v", "e") in a SCRAM message,
+// or null.
+function _PgScram_Attribute(message, name) {
+    let n = __string_length(message);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(message, bytes, 0);
+    let prefix = name + "=";
+    let result = null;
+    let start = 0;
+    let i = 0;
+    while (i <= n && result == null) {
+        if (i == n || __buffer_get(bytes, i) == 44) {
+            let part = __bytes_to_string(bytes, start, i - start);
+            if (__string_starts_with(part, prefix)) {
+                result = __bytes_to_string(bytes, start + 2, i - start - 2);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    __free_bytes(bytes);
+    return result;
+}
+
+class PgScramClient {
+    // `user` is "" for PostgreSQL. `nonce` must be fresh and printable
+    // (PgScram_Nonce()).
+    constructor(user, password, nonce) {
+        this._password = password;
+        this._nonce = nonce;
+        this._firstBare = "n=" + user + ",r=" + nonce;
+        this._serverSignature = null;
+    }
+
+    // client-first-message.
+    firstMessage() {
+        return "n,," + this._firstBare;
+    }
+
+    // client-final-message for the server-first-message. Returns [text, error].
+    finalMessage(serverFirst) {
+        let nonce = _PgScram_Attribute(serverFirst, "r");
+        let saltText = _PgScram_Attribute(serverFirst, "s");
+        let iterText = _PgScram_Attribute(serverFirst, "i");
+        if (nonce == null || saltText == null || iterText == null) {
+            return ["", "SCRAM: malformed server-first-message"];
+        }
+        if (!__string_starts_with(nonce, this._nonce) || nonce == this._nonce) {
+            return ["", "SCRAM: the server nonce does not extend the client nonce"];
+        }
+        let salt = PgBase64Decode(saltText);
+        if (salt[1] != null) {
+            return ["", "SCRAM: " + salt[1]];
+        }
+        let iterations = Text_ParseInt(iterText, 10);
+        if (iterations[1] != null || iterations[0] < 1) {
+            return ["", "SCRAM: invalid iteration count"];
+        }
+        let withoutProof = "c=biws,r=" + nonce;
+        let authMessage = this._firstBare + "," + serverFirst + "," + withoutProof;
+        let salted = _PgScram_SaltedPassword(this._password, salt[0], iterations[0]);
+        let clientKey = PgHmacSha256(salted, "Client Key");
+        let storedKey = PgSha256(clientKey);
+        let clientSignature = PgHmacSha256(storedKey, authMessage);
+        let proof = PgXorBytes(clientKey, clientSignature);
+        let serverKey = PgHmacSha256(salted, "Server Key");
+        this._serverSignature = PgBase64Encode(PgHmacSha256(serverKey, authMessage));
+        return [withoutProof + ",p=" + PgBase64Encode(proof), null];
+    }
+
+    // Checks the server-final-message. Returns null when the server proved it
+    // knows the password, otherwise an error.
+    verify(serverFinal) {
+        let error = _PgScram_Attribute(serverFinal, "e");
+        if (error != null) {
+            return "SCRAM: the server rejected the proof (" + error + ")";
+        }
+        let signature = _PgScram_Attribute(serverFinal, "v");
+        if (signature == null || this._serverSignature == null || signature != this._serverSignature) {
+            return "SCRAM: the server signature does not match";
+        }
+        return null;
+    }
+}

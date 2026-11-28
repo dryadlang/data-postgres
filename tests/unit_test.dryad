@@ -1,0 +1,329 @@
+// @auto-test
+// Unit tests that need no server: crypto, SCRAM, float encoding, placeholder
+// rewriting, URL parsing, protocol framing.
+
+import { PgSha256 } from "../src/crypto/sha256";
+import { PgHmacSha256, PgPbkdf2Sha256, PgXorBytes } from "../src/crypto/hmac";
+import { PgBase64Encode, PgBase64Decode } from "../src/crypto/base64";
+import { PgScramClient, PgScram_Nonce } from "../src/auth/scram";
+import { PgFloat_ToFloat8, PgFloat_Read, PgType_Decode, PgType_Encode } from "../src/protocol/types";
+import { PgWire, PgWire_Message, PgWire_Int32, PgWire_Int16, PgWire_CString, _PgReader } from "../src/protocol/wire";
+import { _PgSql_Rewrite } from "../src/sql";
+import { PgTarget_Parse } from "../src/target";
+import { _PgSession_TagCount } from "../src/session";
+import { PgDriver } from "../src/postgres";
+import { IDataDriver, Data_Drivers, Data_Open } from "@std/data";
+import { Buffer_GetActualHandle } from "@std/buffers/buffer";
+
+function show(value) {
+    let kind = __runtime_value_kind(value);
+    if (kind == "string") {
+        return "\"" + value + "\"";
+    }
+    if (kind == "integer") {
+        return __int_to_string(value);
+    }
+    if (kind == "boolean") {
+        if (value) {
+            return "true";
+        }
+        return "false";
+    }
+    if (kind == "null") {
+        return "null";
+    }
+    return "<" + kind + ">";
+}
+
+function all(checks) {
+    let i = 0;
+    while (i < __runtime_array_length(checks)) {
+        let check = checks[i];
+        if (__runtime_value_kind(check[1]) != __runtime_value_kind(check[2]) || check[1] != check[2]) {
+            return check[0] + ": expected " + show(check[2]) + ", got " + show(check[1]);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function hex(s) {
+    let digits = "0123456789abcdef";
+    let h = __alloc_bytes(__string_length(s) + 1);
+    __string_to_bytes(s, h, 0);
+    let d = __alloc_bytes(17);
+    __string_to_bytes(digits, d, 0);
+    let out = "";
+    let i = 0;
+    while (i < __string_length(s)) {
+        let b = __buffer_get(h, i);
+        out = out + __bytes_to_string(d, b >> 4, 1) + __bytes_to_string(d, b & 15, 1);
+        i = i + 1;
+    }
+    __free_bytes(h);
+    __free_bytes(d);
+    return out;
+}
+
+// A float through the binary encoding and back.
+function roundTrip(x) {
+    let bytes = PgFloat_ToFloat8(x);
+    let h = __alloc_bytes(9);
+    __string_to_bytes(bytes, h, 0);
+    let back = PgFloat_Read(new _PgReader(h, 0, 8), 8);
+    __free_bytes(h);
+    return back;
+}
+
+function powerOfTwo(n) {
+    let v = 1.0;
+    let i = 0;
+    while (i < n) {
+        v = v * 2.0;
+        i = i + 1;
+    }
+    while (i > n) {
+        v = v / 2.0;
+        i = i - 1;
+    }
+    return v;
+}
+
+function test_sha256_vectors() {
+    return all([
+        ["empty", hex(PgSha256("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
+        ["abc", hex(PgSha256("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"],
+        ["two blocks", hex(PgSha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"],
+        ["55 bytes (padding fits)", hex(PgSha256("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"],
+        ["56 bytes (padding spills)", hex(PgSha256("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"]
+    ]);
+}
+
+function test_hmac_and_pbkdf2() {
+    return all([
+        ["hmac", hex(PgHmacSha256("key", "The quick brown fox jumps over the lazy dog")), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"],
+        ["long key is hashed", PgBase64Encode(PgHmacSha256("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk", "m")), "9scQ8nX16LY2BMvfIVIrwWWFUMcl+OQt0+7HDvWDSqs="],
+        ["pbkdf2 c=1", hex(PgPbkdf2Sha256("password", "salt", 1)), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"],
+        ["pbkdf2 c=2", hex(PgPbkdf2Sha256("password", "salt", 2)), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"],
+        ["xor", hex(PgXorBytes(PgBase64Decode("AP8=")[0], PgBase64Decode("//8=")[0])), "ff00"]
+    ]);
+}
+
+function test_base64() {
+    return all([
+        ["empty", PgBase64Encode(""), ""],
+        ["one", PgBase64Encode("f"), "Zg=="],
+        ["two", PgBase64Encode("fo"), "Zm8="],
+        ["three", PgBase64Encode("foo"), "Zm9v"],
+        ["binary", PgBase64Encode(PgBase64Decode("+/8A")[0]), "+/8A"],
+        ["decode", PgBase64Decode("Zm9vYg==")[0], "foob"],
+        ["bad length", PgBase64Decode("Zm9")[1], "Invalid base64: length is not a multiple of 4"],
+        ["bad character", PgBase64Decode("Zm9*")[1], "Invalid base64 character at 3"]
+    ]);
+}
+
+// RFC 7677, section 3.
+function test_scram_rfc7677() {
+    let client = new PgScramClient("user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+    let reply = client.finalMessage("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+    let other = new PgScramClient("", "pencil", "abc");
+    return all([
+        ["first", client.firstMessage(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"],
+        ["final", reply[0], "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="],
+        ["server verified", client.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="), null],
+        ["forged server", client.verify("v=AAAA"), "SCRAM: the server signature does not match"],
+        ["server error", client.verify("e=invalid-proof"), "SCRAM: the server rejected the proof (invalid-proof)"],
+        ["foreign nonce", other.finalMessage("r=xyz,s=QUJD,i=1")[1], "SCRAM: the server nonce does not extend the client nonce"],
+        ["same nonce", other.finalMessage("r=abc,s=QUJD,i=1")[1], "SCRAM: the server nonce does not extend the client nonce"],
+        ["bad iterations", other.finalMessage("r=abcd,s=QUJD,i=0")[1], "SCRAM: invalid iteration count"],
+        ["bad salt", other.finalMessage("r=abcd,s=Q,i=1")[1], "SCRAM: Invalid base64: length is not a multiple of 4"],
+        ["malformed", other.finalMessage("nonsense")[1], "SCRAM: malformed server-first-message"],
+        ["verify before final", other.verify("v=abc"), "SCRAM: the server signature does not match"],
+        ["nonce length", __string_length(PgScram_Nonce()), 24],
+        ["nonces differ", PgScram_Nonce() != PgScram_Nonce(), true]
+    ]);
+}
+
+function test_float_encoding() {
+    let tiny = powerOfTwo(0 - 1074);
+    let huge = powerOfTwo(1023) * 1.9999999999999998;
+    let inf = huge * 2.0;
+    let nan = inf - inf;
+    return all([
+        ["one", hex(PgFloat_ToFloat8(1.0)), "3ff0000000000000"],
+        ["0.1", hex(PgFloat_ToFloat8(0.1)), "3fb999999999999a"],
+        ["negative", hex(PgFloat_ToFloat8(0.0 - 2.5)), "c004000000000000"],
+        ["zero", hex(PgFloat_ToFloat8(0.0)), "0000000000000000"],
+        ["smallest subnormal", hex(PgFloat_ToFloat8(tiny)), "0000000000000001"],
+        ["largest", hex(PgFloat_ToFloat8(huge)), "7fefffffffffffff"],
+        ["infinity", hex(PgFloat_ToFloat8(inf)), "7ff0000000000000"],
+        ["-infinity", hex(PgFloat_ToFloat8(0.0 - inf)), "fff0000000000000"],
+        ["nan", hex(PgFloat_ToFloat8(nan)), "7ff8000000000000"],
+        ["round trip 1/3", roundTrip(1.0 / 3.0) == 1.0 / 3.0, true],
+        ["round trip subnormal", roundTrip(tiny * 3.0) == tiny * 3.0, true],
+        ["round trip largest", roundTrip(huge) == huge, true],
+        ["round trip -infinity", roundTrip(0.0 - inf) == 0.0 - inf, true],
+        ["round trip nan", roundTrip(nan) != roundTrip(nan), true]
+    ]);
+}
+
+function test_value_mapping() {
+    let h = __alloc_bytes(8);
+    __string_to_bytes("t12345", h, 0);
+    let bytesBool = PgType_Decode(16, new _PgReader(h, 0, 1), 1);
+    let small = PgType_Decode(23, new _PgReader(h, 1, 5), 5);
+    __free_bytes(h);
+    let h2 = __alloc_bytes(32);
+    __string_to_bytes("-9223372036854775808", h2, 0);
+    let min = PgType_Decode(20, new _PgReader(h2, 0, 20), 20);
+    let numeric = PgType_Decode(1700, new _PgReader(h2, 0, 5), 5);
+    __free_bytes(h2);
+    let f4 = __alloc_bytes(4);
+    __string_to_bytes(PgWire_Int32(1069547520), f4, 0);
+    let single = PgType_Decode(700, new _PgReader(f4, 0, 4), 4);
+    __free_bytes(f4);
+    return all([
+        ["bool", bytesBool, true],
+        ["int4", small, 12345],
+        ["int8 min", min, 0 - 9223372036854775807 - 1],
+        ["numeric stays text", numeric, "-9223"],
+        ["float4", single, 1.5],
+        ["encode int", PgType_Encode(42, 1)[2], "42"],
+        ["encode bool", PgType_Encode(false, 1)[2], "false"],
+        ["encode null", PgType_Encode(null, 1)[2], null],
+        ["encode float is binary", PgType_Encode(1.0, 1)[1], 1],
+        ["encode text type unknown", PgType_Encode("x", 1)[0], 0],
+        ["encode array", PgType_Encode([1], 3)[3], "Parameter 3 has unsupported type array"]
+    ]);
+}
+
+function test_placeholders() {
+    return all([
+        ["basic", _PgSql_Rewrite("SELECT * FROM t WHERE a = ? AND b = ?")[0], "SELECT * FROM t WHERE a = $1 AND b = $2"],
+        ["count", _PgSql_Rewrite("? ? ?")[1], 3],
+        ["string", _PgSql_Rewrite("SELECT '?', ?")[0], "SELECT '?', $1"],
+        ["doubled quote", _PgSql_Rewrite("SELECT 'it''s ?', ?")[0], "SELECT 'it''s ?', $1"],
+        ["E string", _PgSql_Rewrite("SELECT E'\\'?', ?")[0], "SELECT E'\\'?', $1"],
+        ["identifier", _PgSql_Rewrite("SELECT \"a?\" FROM t WHERE x = ?")[0], "SELECT \"a?\" FROM t WHERE x = $1"],
+        ["line comment", _PgSql_Rewrite("SELECT ? -- why?\n")[0], "SELECT $1 -- why?\n"],
+        ["block comment", _PgSql_Rewrite("SELECT /* ? */ ?")[0], "SELECT /* ? */ $1"],
+        ["dollar quote", _PgSql_Rewrite("SELECT $$?$$, $x$ ? $x$, ?")[0], "SELECT $$?$$, $x$ ? $x$, $1"],
+        ["native $n kept", _PgSql_Rewrite("SELECT data ? 'k' FROM t WHERE id = $1")[0], "SELECT data ? 'k' FROM t WHERE id = $1"],
+        ["native flag", _PgSql_Rewrite("SELECT $1")[2], true],
+        ["cast is not a placeholder", _PgSql_Rewrite("SELECT ?::int")[0], "SELECT $1::int"],
+        ["none", _PgSql_Rewrite("SELECT 1")[1], 0]
+    ]);
+}
+
+function test_target() {
+    let full = PgTarget_Parse("//app:s%40cret@db.local:6543/shop?sslmode=require&application_name=web")[0];
+    let short = PgTarget_Parse("//app@db.local")[0];
+    return all([
+        ["user", full.user, "app"],
+        ["password decoded", full.password, "s@cret"],
+        ["host", full.host, "db.local"],
+        ["port", full.port, 6543],
+        ["database", full.database, "shop"],
+        ["sslmode", full.sslmode, "require"],
+        ["application_name", full.applicationName, "web"],
+        ["default port", short.port, 5432],
+        ["database defaults to user", short.database, "app"],
+        ["default sslmode", short.sslmode, "disable"],
+        ["no slashes", PgTarget_Parse("app@db")[1], "postgres URLs look like postgres://user@host[:port]/database"],
+        ["no user", PgTarget_Parse("//db.local/shop")[1], "The postgres URL needs a user: postgres://user@host/database"],
+        ["bad port", PgTarget_Parse("//a@h:99999/d")[1], "Invalid port in the postgres URL"],
+        ["bad escape", PgTarget_Parse("//a%4@h/d")[1], "Invalid percent-encoding in the postgres URL"],
+        ["verify-full", PgTarget_Parse("//a@h/d?sslmode=verify-full")[1], "sslmode=verify-full is not supported: @std/net TlsStream does not verify certificates yet"],
+        ["bad sslmode", PgTarget_Parse("//a@h/d?sslmode=maybe")[1], "sslmode must be disable or require, got 'maybe'"],
+        ["unknown option", PgTarget_Parse("//a@h/d?colour=red")[1], "Unknown option 'colour' in the postgres URL"],
+        ["option without value", PgTarget_Parse("//a@h/d?sslmode")[1], "Invalid option 'sslmode' in the postgres URL"]
+    ]);
+}
+
+function test_command_tags() {
+    return all([
+        ["insert", _PgSession_TagCount("INSERT 0 3"), 3],
+        ["update", _PgSession_TagCount("UPDATE 12"), 12],
+        ["delete", _PgSession_TagCount("DELETE 0"), 0],
+        ["ddl", _PgSession_TagCount("CREATE TABLE"), 0],
+        ["select", _PgSession_TagCount("SELECT 7"), 7]
+    ]);
+}
+
+// A stream that serves fixed bytes in small pieces and records writes.
+class ChunkedStream {
+    constructor(bytes, piece) {
+        this.bytes = bytes;
+        this.piece = piece;
+        this.pos = 0;
+        this.written = "";
+    }
+
+    read(buffer, offset, count) {
+        let n = __string_length(this.bytes) - this.pos;
+        if (n > this.piece) {
+            n = this.piece;
+        }
+        if (n > count) {
+            n = count;
+        }
+        if (n <= 0) {
+            return 0;
+        }
+        let h = __alloc_bytes(__string_length(this.bytes) + 1);
+        __string_to_bytes(this.bytes, h, 0);
+        __string_to_bytes(__bytes_to_string(h, this.pos, n), Buffer_GetActualHandle(buffer), offset);
+        __free_bytes(h);
+        this.pos = this.pos + n;
+        return n;
+    }
+
+    write(buffer, offset, count) {
+        this.written = this.written + __bytes_to_string(Buffer_GetActualHandle(buffer), offset, count);
+        return count;
+    }
+}
+
+function test_wire_framing() {
+    let big = "";
+    let i = 0;
+    while (i < 7000) {
+        big = big + "0123456789";
+        i = i + 1;
+    }
+    let stream = new ChunkedStream(PgWire_Message("S", PgWire_CString("server_version") + PgWire_CString("17.2"))
+        + PgWire_Message("D", PgWire_Int16(1) + PgWire_Int32(__string_length(big)) + big)
+        + PgWire_Message("Z", "I"), 7);
+    let wire = new PgWire(stream);
+    let first = wire.readMessage();
+    let name = first[1].cstring();
+    let version = first[1].cstring();
+    let second = wire.readMessage();
+    second[1].int16();
+    let length = second[1].int32();
+    let tail = second[1].rest();
+    let third = wire.readMessage();
+    let status = third[1].bytes(1);
+    let end = wire.readMessage();
+    wire.send(PgWire_Message("Q", PgWire_CString("SELECT 1")));
+    wire.dispose();
+    return all([
+        ["type", first[0], "S"],
+        ["fields", name + "=" + version, "server_version=17.2"],
+        ["message larger than the buffer", length, 70000],
+        ["payload intact", tail == big, true],
+        ["ready", third[0] + status, "ZI"],
+        ["closed connection", end[2], "The PostgreSQL server closed the connection"],
+        ["written", __string_length(stream.written), 14],
+        ["negative int16", new _PgReader(0, 0, 0).remaining(), 0]
+    ]);
+}
+
+function test_driver_registration() {
+    let failed = Data_Open("postgres:app@nowhere");
+    return all([
+        ["driver", new PgDriver() instanceof IDataDriver, true],
+        ["registered by import", Data_Drivers()[1], "postgres"],
+        ["bad URL reported by Data_Open", failed[1], "postgres URLs look like postgres://user@host[:port]/database"]
+    ]);
+}

@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dryad_ref:
+        description: dryadlang/source ref to build Dryad from
+        required: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The Dryad build must include @std/data. Until it is merged into main,
+  # build from the branch that adds it.
+  DRYAD_REF: ${{ inputs.dryad_ref || 'feat/stdlib-data' }}
+
+jobs:
+  test:
+    name: Unit and PostgreSQL ${{ matrix.postgres }} tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["14", "17"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_USER: dryad
+          # Throwaway password for this run's container; not a stored secret.
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_DB: dryad_test
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dryad -d dryad_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout Dryad
+        uses: actions/checkout@v4
+        with:
+          repository: dryadlang/source
+          ref: ${{ env.DRYAD_REF }}
+          path: dryad-source
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+
+      - name: Build Dryad
+        run: |
+          cmake -S dryad-source/src -B dryad-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDRYAD_BUILD_TESTS=OFF -DDRYAD_BUILD_BENCHMARKS=OFF
+          cmake --build dryad-build --parallel --target dryad
+
+      - name: Test
+        env:
+          DRYAD: ${{ github.workspace }}/dryad-build/bin/dryad
+          PGTEST_URL: postgres://dryad@127.0.0.1:5432/dryad_test
+          PGPASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: scripts/test.sh
