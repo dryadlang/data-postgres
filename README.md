@@ -151,12 +151,15 @@ SSL on. CI runs all of them against PostgreSQL 14 and 17.
 | Module | Contents |
 |--------|----------|
 | `src/postgres.dryad` | `PgDriver`; registers it |
-| `src/session.dryad` | `PgSession`, `PgTransaction`: statements, transactions |
+| `src/session.dryad` | `PgSession`, `PgTransaction`: statements and transactions, a reply-handler table |
+| `src/connection.dryad` | `PgConnection`: TCP, TLS, startup, request/reply exchanges |
 | `src/target.dryad` | URL parsing |
 | `src/sql.dryad` | `?` to `$n` |
 | `src/protocol/wire.dryad` | Message framing over the stream |
+| `src/protocol/messages.dryad` | Builders and readers for each protocol message |
 | `src/protocol/types.dryad` | Value mapping: encoder table by Dryad kind, decoder table by type OID |
 | `src/protocol/float.dryad` | IEEE 754 float4/float8 encoding |
+| `src/auth/authenticator.dryad` | Answers authentication requests: one step function per method |
 | `src/auth/scram.dryad` | SCRAM-SHA-256 client |
 | `src/crypto/` | SHA-256, HMAC-SHA-256, PBKDF2, base64 |
 

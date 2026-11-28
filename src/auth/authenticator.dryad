@@ -1,0 +1,126 @@
+// @dryad/data-postgres/auth/authenticator.dryad
+// Answers the server's AuthenticationRequest messages. Internal.
+//
+// Each request code maps to one step function (_PgAuth_Steps). A step reads
+// the rest of the request, sends what the method needs, and returns null or
+// an error. SCRAM keeps its state on the authenticator between the three
+// SASL steps.
+
+import { PgMessage_Password, PgMessage_SaslInitial, PgMessage_SaslResponse } from "../protocol/messages";
+import { PgScramClient, PgScram_Nonce } from "./scram";
+
+let _PgAuth_Mechanism = "SCRAM-SHA-256";
+
+class PgAuthenticator {
+    // `wire`: the connection's PgWire. `password`: from the URL or
+    // PGPASSWORD, or null.
+    constructor(wire, password) {
+        this.wire = wire;
+        this.password = password;
+        this.scram = null;
+    }
+
+    // One AuthenticationRequest. Returns null or an error.
+    answer(reader) {
+        let code = reader.int32();
+        let step = _PgAuth_Steps[__int_to_string(code)];
+        if (step == null) {
+            return "Unsupported PostgreSQL authentication method (code " + __int_to_string(code) + ")";
+        }
+        return step(this, reader);
+    }
+
+    requirePassword() {
+        if (this.password == null) {
+            return "The PostgreSQL server asks for a password: put it in the URL or in PGPASSWORD";
+        }
+        return null;
+    }
+
+    // The SCRAM exchange in progress, or an error when there is none.
+    requireScram() {
+        if (this.scram == null) {
+            return "Unexpected SASL message from the server";
+        }
+        return null;
+    }
+}
+
+// 0: AuthenticationOk.
+function _PgAuth_Ok(auth, reader) {
+    return null;
+}
+
+// 3: cleartext password.
+function _PgAuth_Cleartext(auth, reader) {
+    let err = auth.requirePassword();
+    if (err != null) {
+        return err;
+    }
+    return auth.wire.send(PgMessage_Password(auth.password));
+}
+
+// 5: md5 (deprecated by PostgreSQL, and not implemented).
+function _PgAuth_Md5(auth, reader) {
+    return "md5 password authentication is not supported; configure the server for scram-sha-256";
+}
+
+// Whether the server's list of SASL mechanisms includes `mechanism`.
+function _PgAuth_Offers(reader, mechanism) {
+    let offered = false;
+    while (reader.remaining() > 1) {
+        if (reader.cstring() == mechanism) {
+            offered = true;
+        }
+    }
+    return offered;
+}
+
+// 10: SASL, with the list of mechanisms. Sends client-first-message.
+function _PgAuth_SaslStart(auth, reader) {
+    let offered = _PgAuth_Offers(reader, _PgAuth_Mechanism);
+    let err = auth.requirePassword();
+    if (err != null) {
+        return err;
+    }
+    if (!offered) {
+        return "The server offers no SASL mechanism this client supports (SCRAM-SHA-256)";
+    }
+    let nonce = PgScram_Nonce();
+    if (nonce == null) {
+        return "Cannot read random bytes for the SCRAM nonce";
+    }
+    auth.scram = new PgScramClient("", auth.password, nonce);
+    return auth.wire.send(PgMessage_SaslInitial(_PgAuth_Mechanism, auth.scram.firstMessage()));
+}
+
+// 11: server-first-message. Sends client-final-message with the proof.
+function _PgAuth_SaslContinue(auth, reader) {
+    let err = auth.requireScram();
+    if (err != null) {
+        return err;
+    }
+    let reply = auth.scram.finalMessage(reader.rest());
+    if (reply[1] != null) {
+        return reply[1];
+    }
+    return auth.wire.send(PgMessage_SaslResponse(reply[0]));
+}
+
+// 12: server-final-message. The server proves it knows the password too.
+function _PgAuth_SaslFinal(auth, reader) {
+    let err = auth.requireScram();
+    if (err != null) {
+        return err;
+    }
+    return auth.scram.verify(reader.rest());
+}
+
+let _PgAuth_Steps = {
+    "0": _PgAuth_Ok,
+    "3": _PgAuth_Cleartext,
+    "5": _PgAuth_Md5,
+    "10": _PgAuth_SaslStart,
+    "11": _PgAuth_SaslContinue,
+    "12": _PgAuth_SaslFinal
+};

@@ -1,0 +1,180 @@
+// @dryad/data-postgres/connection.dryad
+// PgConnection: one PostgreSQL connection. TCP, optional TLS, startup and
+// authentication, then request/response exchanges that end at ReadyForQuery.
+// Internal; PgSession builds statements on top of it.
+
+import { NetworkException } from "@std/core/exceptions";
+import { TcpClient_Connect } from "@std/net/tcp_client";
+import { TlsStream_Connect, TlsStream_IsAvailable, TlsOptions } from "@std/net/tls_stream";
+import { PgWire } from "./protocol/wire";
+import {
+    PgMessage_Startup,
+    PgMessage_SslRequest,
+    PgMessage_Terminate,
+    PgMessage_ErrorText
+} from "./protocol/messages";
+import { PgAuthenticator } from "./auth/authenticator";
+
+// The byte that accepts an SSLRequest ("S").
+let _PgConnection_SslAccepted = 83;
+
+// How sslmode translates to certificate checks (libpq's meanings):
+// require encrypts without authenticating the server; verify-ca checks the
+// chain; verify-full checks the chain and the host name. sslrootcert, when
+// given, replaces the system's CAs for the checks.
+function _PgConnection_TlsOptions(config) {
+    let options = new TlsOptions();
+    if (config.sslmode == "require") {
+        options.verify = false;
+        return options;
+    }
+    options.checkHostname = config.sslmode == "verify-full";
+    options.caFile = config.sslrootcert;
+    return options;
+}
+
+// ---------------------------------------------------------------------------
+// Startup: message type -> handler(connection, authenticator, reader)
+// ---------------------------------------------------------------------------
+
+function _PgConnection_OnAuthentication(connection, auth, reader) {
+    return auth.answer(reader);
+}
+
+function _PgConnection_OnStartupError(connection, auth, reader) {
+    return PgMessage_ErrorText(reader);
+}
+
+function _PgConnection_OnParameterStatus(connection, context, reader) {
+    let name = reader.cstring();
+    __runtime_object_set(connection.parameters, name, reader.cstring());
+    return null;
+}
+
+// BackendKeyData (K) and NoticeResponse (N) need no answer.
+let _PgConnection_Startup = {
+    "R": _PgConnection_OnAuthentication,
+    "E": _PgConnection_OnStartupError,
+    "S": _PgConnection_OnParameterStatus
+};
+
+class PgConnection {
+    constructor(config) {
+        this.config = config;
+        this._client = null;
+        this._wire = null;
+        // Transaction status from the last ReadyForQuery: I, T or E.
+        this.status = "I";
+        // ParameterStatus values reported by the server (server_version...).
+        this.parameters = __runtime_create_object();
+    }
+
+    isOpen() {
+        return this._wire != null;
+    }
+
+    // Connects, encrypts if asked, and authenticates. Returns null or an
+    // error (the connection is closed then).
+    open() {
+        let config = this.config;
+        let client = TcpClient_Connect(config.host, config.port);
+        if (client._lastError != null) {
+            return NetworkException("Cannot connect to PostgreSQL at " + config.host + ":" + __int_to_string(config.port) + ": " + client._lastError);
+        }
+        this._client = client;
+        this._wire = new PgWire(client.getStream());
+        let err = null;
+        if (config.sslmode != "disable") {
+            err = this._startTls();
+        }
+        if (err == null) {
+            err = this._wire.send(PgMessage_Startup(config.user, config.database, config.applicationName));
+        }
+        if (err == null) {
+            err = this._dispatch(_PgConnection_Startup, new PgAuthenticator(this._wire, config.password));
+        }
+        if (err != null) {
+            this.close();
+        }
+        return err;
+    }
+
+    // SSLRequest, then TLS over the same socket.
+    _startTls() {
+        let mode = this.config.sslmode;
+        if (!TlsStream_IsAvailable()) {
+            return NetworkException("sslmode=" + mode + " needs a Dryad build with TLS support");
+        }
+        let err = this._wire.send(PgMessage_SslRequest());
+        if (err != null) {
+            return err;
+        }
+        let answer = this._wire.readByte();
+        if (answer[1] != null) {
+            return answer[1];
+        }
+        if (answer[0] != _PgConnection_SslAccepted) {
+            return NetworkException("The PostgreSQL server does not accept SSL connections (sslmode=" + mode + ")");
+        }
+        let tls = TlsStream_Connect(this._client._socket._fd, this.config.host, _PgConnection_TlsOptions(this.config));
+        if (__runtime_value_kind(tls) == "string") {
+            return NetworkException("TLS handshake with PostgreSQL failed: " + tls);
+        }
+        this._wire.stream = tls;
+        return null;
+    }
+
+    // Reads messages until ReadyForQuery, passing each one to
+    // `handlers[type](this, context, reader)` when there is a handler. A
+    // handler returns null, or an error that ends the exchange. Returns null
+    // or the first error.
+    _dispatch(handlers, context) {
+        while (true) {
+            let message = this._wire.readMessage();
+            if (message[2] != null) {
+                return message[2];
+            }
+            let type = message[0];
+            let reader = message[1];
+            if (type == "Z") {
+                this.status = reader.bytes(1);
+                return null;
+            }
+            let handle = handlers[type];
+            if (handle != null) {
+                let err = handle(this, context, reader);
+                if (err != null) {
+                    return err;
+                }
+            }
+        }
+    }
+
+    // Sends `bytes`, then reads the replies up to ReadyForQuery through
+    // `handlers` (see _dispatch). The handlers record server errors in
+    // `context` and return null, so an error here is a broken connection,
+    // which is then closed. Returns null or that error.
+    exchange(bytes, handlers, context) {
+        let err = this._wire.send(bytes);
+        if (err == null) {
+            err = this._dispatch(handlers, context);
+        }
+        if (err != null) {
+            this.close();
+        }
+        return err;
+    }
+
+    close() {
+        if (this._wire != null) {
+            this._wire.send(PgMessage_Terminate());
+            this._wire.dispose();
+            this._wire = null;
+        }
+        if (this._client != null) {
+            this._client.close();
+            this._client = null;
+        }
+        return null;
+    }
+}

@@ -64,6 +64,15 @@ class _PgReader {
         return this.end - this.pos;
     }
 
+    // The next byte, without consuming it.
+    peek() {
+        return __buffer_get(this._h, this.pos);
+    }
+
+    skip(count) {
+        this.pos = this.pos + count;
+    }
+
     byte() {
         let b = __buffer_get(this._h, this.pos);
         this.pos = this.pos + 1;
