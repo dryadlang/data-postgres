@@ -14,7 +14,7 @@
 // does. The port defaults to 5432; the database defaults to the user name.
 
 import { ArgumentException } from "@std/core/exceptions";
-import { Text_ParseInt } from "@std/text";
+import { Text_IndexOf, Text_Slice, Text_Split, Text_ParseInt } from "@std/text";
 
 class PgConfig {
     constructor() {
@@ -29,209 +29,218 @@ class PgConfig {
     }
 }
 
-function _PgTarget_HexValue(c) {
+let _PgTarget_Usage = "postgres URLs look like postgres://user@host[:port]/database";
+let _PgTarget_NeedsUser = "The postgres URL needs a user: postgres://user@host/database";
+let _PgTarget_BadEscape = "Invalid percent-encoding in the postgres URL";
+
+// [before, after] around the first `separator`, or [text, null] without one.
+function _PgTarget_Cut(text, separator) {
+    let at = Text_IndexOf(text, separator)[0];
+    if (at < 0) {
+        return [text, null];
+    }
+    return [Text_Slice(text, 0, at)[0], Text_Slice(text, at + 1, __string_length(text))[0]];
+}
+
+function _PgTarget_HexDigit(c) {
     if (c >= 48 && c <= 57) {
         return c - 48;
     }
-    if (c >= 65 && c <= 70) {
-        return c - 55;
-    }
-    if (c >= 97 && c <= 102) {
-        return c - 87;
+    let lower = c | 32;
+    if (lower >= 97 && lower <= 102) {
+        return lower - 87;
     }
     return 0 - 1;
 }
 
-// Percent-decoding. Returns [text, error].
+// Percent-decoding. Returns the text, or null when an escape is malformed.
+// Decoding only shrinks the text, so it works in place in one buffer.
 function _PgTarget_Decode(text) {
-    let n = __string_length(text);
-    let src = __alloc_bytes(n + 1);
-    __string_to_bytes(text, src, 0);
-    let out = __alloc_bytes(n + 1);
-    let o = 0;
-    let i = 0;
-    let err = null;
-    while (i < n && err == null) {
-        let c = __buffer_get(src, i);
-        if (c == 37) {
-            let hi = 0 - 1;
-            let lo = 0 - 1;
-            if (i + 2 < n) {
-                hi = _PgTarget_HexValue(__buffer_get(src, i + 1));
-                lo = _PgTarget_HexValue(__buffer_get(src, i + 2));
-            }
-            if (hi < 0 || lo < 0) {
-                err = ArgumentException("Invalid percent-encoding in the postgres URL");
-            } else {
-                __buffer_set(out, o, hi * 16 + lo);
-                o = o + 1;
-                i = i + 3;
-            }
-        } else {
-            __buffer_set(out, o, c);
-            o = o + 1;
-            i = i + 1;
-        }
-    }
-    let decoded = __bytes_to_string(out, 0, o);
-    __free_bytes(src);
-    __free_bytes(out);
-    if (err != null) {
-        return ["", err];
-    }
-    return [decoded, null];
-}
-
-// Index of byte `c` in `text` from `start`, or -1.
-function _PgTarget_Find(text, c, start) {
     let n = __string_length(text);
     let bytes = __alloc_bytes(n + 1);
     __string_to_bytes(text, bytes, 0);
-    let i = start;
-    let found = 0 - 1;
-    while (i < n && found < 0) {
-        if (__buffer_get(bytes, i) == c) {
-            found = i;
+    let o = 0;
+    let i = 0;
+    while (i < n) {
+        let c = __buffer_get(bytes, i);
+        if (c == 37) {
+            c = 0 - 1;
+            if (i + 2 < n) {
+                let hi = _PgTarget_HexDigit(__buffer_get(bytes, i + 1));
+                let lo = _PgTarget_HexDigit(__buffer_get(bytes, i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    c = hi * 16 + lo;
+                }
+            }
+            if (c < 0) {
+                __free_bytes(bytes);
+                return null;
+            }
+            i = i + 2;
+        }
+        __buffer_set(bytes, o, c);
+        o = o + 1;
+        i = i + 1;
+    }
+    let decoded = __bytes_to_string(bytes, 0, o);
+    __free_bytes(bytes);
+    return decoded;
+}
+
+// ---------------------------------------------------------------------------
+// Options: name -> setter(config, value), which returns null or an error
+// ---------------------------------------------------------------------------
+
+let _PgTarget_SslModes = { "disable": true, "require": true, "verify-ca": true, "verify-full": true };
+
+function _PgTarget_SetSslmode(config, value) {
+    if (_PgTarget_SslModes[value] != true) {
+        return ArgumentException("sslmode must be disable, require, verify-ca or verify-full, got '" + value + "'");
+    }
+    config.sslmode = value;
+    return null;
+}
+
+function _PgTarget_SetSslrootcert(config, value) {
+    if (value == "") {
+        return ArgumentException("sslrootcert must be a file path");
+    }
+    config.sslrootcert = value;
+    return null;
+}
+
+function _PgTarget_SetApplicationName(config, value) {
+    config.applicationName = value;
+    return null;
+}
+
+let _PgTarget_Setters = {
+    "sslmode": _PgTarget_SetSslmode,
+    "sslrootcert": _PgTarget_SetSslrootcert,
+    "application_name": _PgTarget_SetApplicationName
+};
+
+// One "name=value" option. Returns null or an error.
+function _PgTarget_Option(config, pair) {
+    let parts = _PgTarget_Cut(pair, "=");
+    if (parts[0] == "" || parts[1] == null) {
+        return ArgumentException("Invalid option '" + pair + "' in the postgres URL");
+    }
+    let value = _PgTarget_Decode(parts[1]);
+    if (value == null) {
+        return ArgumentException(_PgTarget_BadEscape);
+    }
+    let setter = _PgTarget_Setters[parts[0]];
+    if (setter == null) {
+        return ArgumentException("Unknown option '" + parts[0] + "' in the postgres URL");
+    }
+    return setter(config, value);
+}
+
+// "a=1&b=2", or null for none. A trailing "&" is allowed. Returns null or an
+// error.
+function _PgTarget_Options(config, query) {
+    if (query == null) {
+        return null;
+    }
+    let pairs = Text_Split(query, "&")[0];
+    let count = __runtime_array_length(pairs);
+    if (pairs[count - 1] == "") {
+        count = count - 1;
+    }
+    let i = 0;
+    while (i < count) {
+        let err = _PgTarget_Option(config, pairs[i]);
+        if (err != null) {
+            return err;
         }
         i = i + 1;
     }
-    __free_bytes(bytes);
-    return found;
+    return null;
 }
 
-function _PgTarget_Slice(text, start, stop) {
-    let n = __string_length(text);
-    let bytes = __alloc_bytes(n + 1);
-    __string_to_bytes(text, bytes, 0);
-    let part = __bytes_to_string(bytes, start, stop - start);
-    __free_bytes(bytes);
-    return part;
+// "user[:password]". Returns null or an error.
+function _PgTarget_Credentials(config, text) {
+    let parts = _PgTarget_Cut(text, ":");
+    let user = _PgTarget_Decode(parts[0]);
+    if (parts[1] != null) {
+        config.password = _PgTarget_Decode(parts[1]);
+        if (config.password == null) {
+            user = null;
+        }
+    }
+    if (user == null) {
+        return ArgumentException(_PgTarget_BadEscape);
+    }
+    if (user == "") {
+        return ArgumentException(_PgTarget_NeedsUser);
+    }
+    config.user = user;
+    return null;
 }
 
-// Applies one "name=value" option. Returns null or an error.
-function _PgTarget_Option(config, pair) {
-    let eq = _PgTarget_Find(pair, 61, 0);
-    if (eq <= 0) {
-        return ArgumentException("Invalid option '" + pair + "' in the postgres URL");
-    }
-    let name = _PgTarget_Slice(pair, 0, eq);
-    let value = _PgTarget_Decode(_PgTarget_Slice(pair, eq + 1, __string_length(pair)));
-    if (value[1] != null) {
-        return value[1];
-    }
-    if (name == "sslmode") {
-        let mode = value[0];
-        if (mode == "disable" || mode == "require" || mode == "verify-ca" || mode == "verify-full") {
-            config.sslmode = mode;
-            return null;
+// "host[:port]". Returns null or an error.
+function _PgTarget_HostPort(config, text) {
+    let parts = _PgTarget_Cut(text, ":");
+    if (parts[1] != null) {
+        let port = Text_ParseInt(parts[1], 10);
+        if (port[1] != null || port[0] < 1 || port[0] > 65535) {
+            return ArgumentException("Invalid port in the postgres URL");
         }
-        return ArgumentException("sslmode must be disable, require, verify-ca or verify-full, got '" + mode + "'");
+        config.port = port[0];
     }
-    if (name == "sslrootcert") {
-        if (value[0] == "") {
-            return ArgumentException("sslrootcert must be a file path");
-        }
-        config.sslrootcert = value[0];
-        return null;
+    if (parts[0] != "") {
+        config.host = parts[0];
     }
-    if (name == "application_name") {
-        config.applicationName = value[0];
-        return null;
+    return null;
+}
+
+// "database", or null: percent-decoded, the user name when empty. Returns
+// null or an error.
+function _PgTarget_Database(config, text) {
+    if (text == null) {
+        text = "";
     }
-    return ArgumentException("Unknown option '" + name + "' in the postgres URL");
+    let database = _PgTarget_Decode(text);
+    if (database == null) {
+        return ArgumentException(_PgTarget_BadEscape);
+    }
+    if (database == "") {
+        database = config.user;
+    }
+    config.database = database;
+    return null;
 }
 
 // Returns [PgConfig, error].
 function PgTarget_Parse(target) {
     if (__runtime_value_kind(target) != "string" || !__string_starts_with(target, "//")) {
-        return [null, ArgumentException("postgres URLs look like postgres://user@host[:port]/database")];
+        return [null, ArgumentException(_PgTarget_Usage)];
     }
+    // //authority/database?query
+    let rest = _PgTarget_Cut(Text_Slice(target, 2, __string_length(target))[0], "?");
+    let path = _PgTarget_Cut(rest[0], "/");
+    let authority = _PgTarget_Cut(path[0], "@");
+    if (authority[1] == null) {
+        return [null, ArgumentException(_PgTarget_NeedsUser)];
+    }
+
     let config = new PgConfig();
-    let rest = _PgTarget_Slice(target, 2, __string_length(target));
-
-    let question = _PgTarget_Find(rest, 63, 0);
-    let options = "";
-    if (question >= 0) {
-        options = _PgTarget_Slice(rest, question + 1, __string_length(rest));
-        rest = _PgTarget_Slice(rest, 0, question);
+    let err = _PgTarget_Credentials(config, authority[0]);
+    if (err == null) {
+        err = _PgTarget_HostPort(config, authority[1]);
     }
-
-    let slash = _PgTarget_Find(rest, 47, 0);
-    let authority = rest;
-    let database = "";
-    if (slash >= 0) {
-        authority = _PgTarget_Slice(rest, 0, slash);
-        database = _PgTarget_Slice(rest, slash + 1, __string_length(rest));
+    if (err == null) {
+        err = _PgTarget_Database(config, path[1]);
     }
-
-    let at = _PgTarget_Find(authority, 64, 0);
-    if (at < 0) {
-        return [null, ArgumentException("The postgres URL needs a user: postgres://user@host/database")];
+    if (err == null) {
+        err = _PgTarget_Options(config, rest[1]);
     }
-    let credentials = _PgTarget_Slice(authority, 0, at);
-    let hostPort = _PgTarget_Slice(authority, at + 1, __string_length(authority));
-
-    let colon = _PgTarget_Find(credentials, 58, 0);
-    let user = credentials;
-    if (colon >= 0) {
-        user = _PgTarget_Slice(credentials, 0, colon);
-        let password = _PgTarget_Decode(_PgTarget_Slice(credentials, colon + 1, __string_length(credentials)));
-        if (password[1] != null) {
-            return [null, password[1]];
-        }
-        config.password = password[0];
+    if (err != null) {
+        return [null, err];
     }
-    let decodedUser = _PgTarget_Decode(user);
-    if (decodedUser[1] != null) {
-        return [null, decodedUser[1]];
-    }
-    if (decodedUser[0] == "") {
-        return [null, ArgumentException("The postgres URL needs a user: postgres://user@host/database")];
-    }
-    config.user = decodedUser[0];
-
-    let portColon = _PgTarget_Find(hostPort, 58, 0);
-    if (portColon >= 0) {
-        let port = Text_ParseInt(_PgTarget_Slice(hostPort, portColon + 1, __string_length(hostPort)), 10);
-        if (port[1] != null || port[0] < 1 || port[0] > 65535) {
-            return [null, ArgumentException("Invalid port in the postgres URL")];
-        }
-        config.port = port[0];
-        hostPort = _PgTarget_Slice(hostPort, 0, portColon);
-    }
-    if (hostPort != "") {
-        config.host = hostPort;
-    }
-
-    let decodedDatabase = _PgTarget_Decode(database);
-    if (decodedDatabase[1] != null) {
-        return [null, decodedDatabase[1]];
-    }
-    config.database = decodedDatabase[0];
-    if (config.database == "") {
-        config.database = config.user;
-    }
-
-    let start = 0;
-    let n = __string_length(options);
-    while (start < n) {
-        let amp = _PgTarget_Find(options, 38, start);
-        let stop = amp;
-        if (amp < 0) {
-            stop = n;
-        }
-        let err = _PgTarget_Option(config, _PgTarget_Slice(options, start, stop));
-        if (err != null) {
-            return [null, err];
-        }
-        start = stop + 1;
-    }
-
-    if (config.password == null) {
-        let fromEnv = __getenv("PGPASSWORD");
-        if (fromEnv != "") {
-            config.password = fromEnv;
-        }
+    if (config.password == null && __getenv("PGPASSWORD") != "") {
+        config.password = __getenv("PGPASSWORD");
     }
     return [config, null];
 }
