@@ -11,7 +11,16 @@ import { PgType_Decode, PgType_Encode, PgType_ResultFormat } from "../src/protoc
 import { PgWire, PgWire_Message, PgWire_Int32, PgWire_Int16, PgWire_CString, _PgReader } from "../src/protocol/wire";
 import { _PgSql_Rewrite } from "../src/sql";
 import { PgTarget_Parse } from "../src/target";
-import { _PgSession_TagCount, _PgSession_TlsOptions } from "../src/session";
+import {
+    PgMessage_CommandCount,
+    PgMessage_ErrorText,
+    PgMessage_ReadColumns,
+    PgMessage_ReadRow,
+    PgMessage_Prepare,
+    PgMessage_Execute
+} from "../src/protocol/messages";
+import { PgAuthenticator } from "../src/auth/authenticator";
+import { _PgConnection_TlsOptions } from "../src/connection";
 import { PgDriver } from "../src/postgres";
 import { IDataDriver, Data_Drivers, Data_Open } from "@std/data";
 import { Buffer_GetActualHandle } from "@std/buffers/buffer";
@@ -250,11 +259,11 @@ function test_target() {
 
 function test_command_tags() {
     return all([
-        ["insert", _PgSession_TagCount("INSERT 0 3"), 3],
-        ["update", _PgSession_TagCount("UPDATE 12"), 12],
-        ["delete", _PgSession_TagCount("DELETE 0"), 0],
-        ["ddl", _PgSession_TagCount("CREATE TABLE"), 0],
-        ["select", _PgSession_TagCount("SELECT 7"), 7]
+        ["insert", PgMessage_CommandCount("INSERT 0 3"), 3],
+        ["update", PgMessage_CommandCount("UPDATE 12"), 12],
+        ["delete", PgMessage_CommandCount("DELETE 0"), 0],
+        ["ddl", PgMessage_CommandCount("CREATE TABLE"), 0],
+        ["select", PgMessage_CommandCount("SELECT 7"), 7]
     ]);
 }
 
@@ -337,7 +346,7 @@ function test_driver_registration() {
 }
 
 function tlsFor(target) {
-    return _PgSession_TlsOptions(PgTarget_Parse(target)[0]);
+    return _PgConnection_TlsOptions(PgTarget_Parse(target)[0]);
 }
 
 function test_sslmode_to_tls_options() {
@@ -351,5 +360,87 @@ function test_sslmode_to_tls_options() {
         ["verify-ca uses the root cert", verifyCa.caFile, "/ca.pem"],
         ["verify-full checks the host name", verifyFull.checkHostname, true],
         ["verify-full without root cert uses the system CAs", verifyFull.caFile, null]
+    ]);
+}
+
+// A reader over a copy of `bytes` (the handle is never freed; tests only).
+function readerOf(bytes) {
+    let n = __string_length(bytes);
+    let h = __alloc_bytes(n + 1);
+    __string_to_bytes(bytes, h, 0);
+    return new _PgReader(h, 0, n);
+}
+
+// Records what an authenticator sends.
+class RecordingWire {
+    constructor() {
+        this.sent = [];
+    }
+
+    send(bytes) {
+        __runtime_array_push(this.sent, bytes);
+        return null;
+    }
+}
+
+function authRequest(code, rest) {
+    return readerOf(PgWire_Int32(code) + rest);
+}
+
+function test_authenticator() {
+    let wire = new RecordingWire();
+    let auth = new PgAuthenticator(wire, "pw");
+    let noPassword = new PgAuthenticator(new RecordingWire(), null);
+    let mechanisms = PgWire_CString("SCRAM-SHA-256-PLUS") + PgWire_CString("SCRAM-SHA-256") + PgWire_CString("");
+    let onlyPlus = PgWire_CString("SCRAM-SHA-256-PLUS") + PgWire_CString("");
+    let cleartext = auth.answer(authRequest(3, ""));
+    let saslStart = auth.answer(authRequest(10, mechanisms));
+    let first = wire.sent[1];
+    return all([
+        ["ok", auth.answer(authRequest(0, "")), null],
+        ["cleartext sent", cleartext, null],
+        ["cleartext message", wire.sent[0], PgWire_Message("p", PgWire_CString("pw"))],
+        ["cleartext needs a password", noPassword.answer(authRequest(3, "")), "The PostgreSQL server asks for a password: put it in the URL or in PGPASSWORD"],
+        ["md5", auth.answer(authRequest(5, "")), "md5 password authentication is not supported; configure the server for scram-sha-256"],
+        ["unknown method", auth.answer(authRequest(7, "")), "Unsupported PostgreSQL authentication method (code 7)"],
+        ["SASL continue before start", noPassword.answer(authRequest(11, "r=x")), "Unexpected SASL message from the server"],
+        ["SASL final before start", noPassword.answer(authRequest(12, "v=x")), "Unexpected SASL message from the server"],
+        ["SASL needs SCRAM-SHA-256", new PgAuthenticator(new RecordingWire(), "pw").answer(authRequest(10, onlyPlus)), "The server offers no SASL mechanism this client supports (SCRAM-SHA-256)"],
+        ["SASL password checked first", noPassword.answer(authRequest(10, onlyPlus)), "The PostgreSQL server asks for a password: put it in the URL or in PGPASSWORD"],
+        ["SASL start", saslStart, null],
+        ["client-first-message", __string_starts_with(first, "p"), true],
+        ["bad server-first", auth.answer(authRequest(11, "garbage")), "SCRAM: malformed server-first-message"]
+    ]);
+}
+
+function test_messages() {
+    let fields = "S" + PgWire_CString("ERROR") + "C" + PgWire_CString("23505") + "M" + PgWire_CString("duplicate key")
+        + "D" + PgWire_CString("Key (id)=(1) already exists.") + PgWire_CString("");
+    let columns = PgWire_Int16(2)
+        + PgWire_CString("id") + PgWire_Int32(0) + PgWire_Int16(0) + PgWire_Int32(23) + PgWire_Int16(4) + PgWire_Int32(0 - 1) + PgWire_Int16(0)
+        + PgWire_CString("name") + PgWire_Int32(0) + PgWire_Int16(0) + PgWire_Int32(25) + PgWire_Int16(0 - 1) + PgWire_Int32(0 - 1) + PgWire_Int16(0);
+    let names = [];
+    let types = [];
+    let decoders = [];
+    let count = PgMessage_ReadColumns(readerOf(columns), names, types, decoders);
+    let row = PgMessage_ReadRow(readerOf(PgWire_Int16(2) + PgWire_Int32(2) + "42" + PgWire_Int32(0 - 1)), decoders);
+    let parameter = PgType_Encode(7, 1)[0];
+    let prepare = PgMessage_Prepare("SELECT $1", [parameter]);
+    let expectedParse = PgWire_Message("P", PgWire_CString("") + PgWire_CString("SELECT $1") + PgWire_Int16(1) + PgWire_Int32(20));
+    let execute = PgMessage_Execute([parameter, PgType_Encode(null, 2)[0]], [701]);
+    let expectedBind = PgWire_Message("B", PgWire_CString("") + PgWire_CString("")
+        + PgWire_Int16(2) + PgWire_Int16(0) + PgWire_Int16(0)
+        + PgWire_Int16(2) + PgWire_Int32(1) + "7" + PgWire_Int32(0 - 1)
+        + PgWire_Int16(1) + PgWire_Int16(1));
+    return all([
+        ["error text", PgMessage_ErrorText(readerOf(fields)), "duplicate key: Key (id)=(1) already exists. (SQLSTATE 23505)"],
+        ["error without fields", PgMessage_ErrorText(readerOf(PgWire_CString(""))), ""],
+        ["column count", count, 2],
+        ["column names", names[0] + "," + names[1], "id,name"],
+        ["column types", types[1], 25],
+        ["int column decoded", row[0], 42],
+        ["null value", row[1], null],
+        ["prepare = parse + describe + sync", prepare, expectedParse + PgWire_Message("D", "S" + PgWire_CString("")) + PgWire_Message("S", "")],
+        ["execute = bind + execute + sync", execute, expectedBind + PgWire_Message("E", PgWire_CString("") + PgWire_Int32(0)) + PgWire_Message("S", "")]
     ]);
 }

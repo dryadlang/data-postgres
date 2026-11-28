@@ -1,0 +1,190 @@
+// @dryad/data-postgres/protocol/messages.dryad
+// The protocol 3.0 messages this client sends and reads. Internal.
+//
+// Builders return the bytes of complete frontend messages. Readers take a
+// _PgReader positioned at a backend message's payload.
+
+import { PgWire_Message, PgWire_Int32, PgWire_Int16, PgWire_CString } from "./wire";
+import { PgType_Decoder, PgType_ResultFormat } from "./types";
+import { Text_Join } from "@std/text";
+
+let _PgMessage_ProtocolVersion = 196608;
+let _PgMessage_SslRequestCode = 80877103;
+let _PgMessage_Sync = PgWire_Message("S", "");
+let _PgMessage_NoName = PgWire_CString("");
+
+function _PgMessage_Join(parts) {
+    return Text_Join(parts, "")[0];
+}
+
+// ---------------------------------------------------------------------------
+// Frontend
+// ---------------------------------------------------------------------------
+
+function PgMessage_Startup(user, database, applicationName) {
+    return PgWire_Message("", PgWire_Int32(_PgMessage_ProtocolVersion)
+        + PgWire_CString("user") + PgWire_CString(user)
+        + PgWire_CString("database") + PgWire_CString(database)
+        + PgWire_CString("application_name") + PgWire_CString(applicationName)
+        + PgWire_CString("client_encoding") + PgWire_CString("UTF8")
+        + _PgMessage_NoName);
+}
+
+function PgMessage_SslRequest() {
+    return PgWire_Message("", PgWire_Int32(_PgMessage_SslRequestCode));
+}
+
+function PgMessage_Password(password) {
+    return PgWire_Message("p", PgWire_CString(password));
+}
+
+function PgMessage_SaslInitial(mechanism, data) {
+    return PgWire_Message("p", PgWire_CString(mechanism) + PgWire_Int32(__string_length(data)) + data);
+}
+
+function PgMessage_SaslResponse(data) {
+    return PgWire_Message("p", data);
+}
+
+// A simple-protocol statement.
+function PgMessage_Query(sql) {
+    return PgWire_Message("Q", PgWire_CString(sql));
+}
+
+function PgMessage_Terminate() {
+    return PgWire_Message("X", "");
+}
+
+// Parse + Describe (statement) + Sync for the unnamed statement:
+// `parameters` are PgParameters, whose OIDs become the parameter types.
+function PgMessage_Prepare(sql, parameters) {
+    let count = __runtime_array_length(parameters);
+    let parts = [_PgMessage_NoName, PgWire_CString(sql), PgWire_Int16(count)];
+    let i = 0;
+    while (i < count) {
+        __runtime_array_push(parts, PgWire_Int32(parameters[i].oid));
+        i = i + 1;
+    }
+    return PgWire_Message("P", _PgMessage_Join(parts))
+        + PgWire_Message("D", "S" + _PgMessage_NoName)
+        + _PgMessage_Sync;
+}
+
+// Bind + Execute + Sync: `parameters` (PgParameters) as values, results of
+// the column `types` (OIDs) in the format each type prefers.
+function PgMessage_Execute(parameters, types) {
+    let count = __runtime_array_length(parameters);
+    let formats = [PgWire_Int16(count)];
+    let values = [PgWire_Int16(count)];
+    let i = 0;
+    while (i < count) {
+        let parameter = parameters[i];
+        __runtime_array_push(formats, PgWire_Int16(parameter.format));
+        if (parameter.bytes == null) {
+            __runtime_array_push(values, PgWire_Int32(0 - 1));
+        } else {
+            __runtime_array_push(values, PgWire_Int32(__string_length(parameter.bytes)));
+            __runtime_array_push(values, parameter.bytes);
+        }
+        i = i + 1;
+    }
+    let columns = __runtime_array_length(types);
+    let results = [PgWire_Int16(columns)];
+    i = 0;
+    while (i < columns) {
+        __runtime_array_push(results, PgWire_Int16(PgType_ResultFormat(types[i])));
+        i = i + 1;
+    }
+    let bind = _PgMessage_NoName + _PgMessage_NoName + _PgMessage_Join(formats) + _PgMessage_Join(values) + _PgMessage_Join(results);
+    return PgWire_Message("B", bind)
+        + PgWire_Message("E", _PgMessage_NoName + PgWire_Int32(0))
+        + _PgMessage_Sync;
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
+
+// ErrorResponse fields kept for the error text, by field code.
+let _PgMessage_ErrorFields = { "M": "message", "C": "code", "D": "detail" };
+
+// The text of an ErrorResponse: "message: detail (SQLSTATE code)".
+function PgMessage_ErrorText(reader) {
+    let fields = { message: "", code: "", detail: "" };
+    // Fields until a zero byte: a one-byte code, then a C string.
+    while (reader.remaining() > 0 && reader.peek() != 0) {
+        let code = reader.bytes(1);
+        let value = reader.cstring();
+        let name = _PgMessage_ErrorFields[code];
+        if (name != null) {
+            __runtime_object_set(fields, name, value);
+        }
+    }
+    let text = fields.message;
+    if (fields.detail != "") {
+        text = text + ": " + fields.detail;
+    }
+    if (fields.code != "") {
+        text = text + " (SQLSTATE " + fields.code + ")";
+    }
+    return text;
+}
+
+// RowDescription: appends each column's name, type OID and decoder to the
+// three arrays.
+function PgMessage_ReadColumns(reader, names, types, decoders) {
+    let count = reader.int16();
+    let i = 0;
+    while (i < count) {
+        __runtime_array_push(names, reader.cstring());
+        // table OID (4), column number (2)
+        reader.skip(6);
+        let oid = reader.int32();
+        __runtime_array_push(types, oid);
+        __runtime_array_push(decoders, PgType_Decoder(oid));
+        // type size (2), type modifier (4), format (2)
+        reader.skip(8);
+        i = i + 1;
+    }
+    return count;
+}
+
+// DataRow: the row's values, decoded by the columns' decoders.
+function PgMessage_ReadRow(reader, decoders) {
+    let count = reader.int16();
+    let row = [];
+    let i = 0;
+    while (i < count) {
+        let length = reader.int32();
+        if (length < 0) {
+            __runtime_array_push(row, null);
+        } else {
+            let decode = decoders[i];
+            __runtime_array_push(row, decode(reader, length));
+        }
+        i = i + 1;
+    }
+    return row;
+}
+
+// The affected-row count in a CommandComplete tag ("INSERT 0 3" -> 3,
+// "UPDATE 2" -> 2, "CREATE TABLE" -> 0).
+function PgMessage_CommandCount(tag) {
+    let n = __string_length(tag);
+    let bytes = __alloc_bytes(n + 1);
+    __string_to_bytes(tag, bytes, 0);
+    let start = n;
+    while (start > 0 && __buffer_get(bytes, start - 1) >= 48 && __buffer_get(bytes, start - 1) <= 57) {
+        start = start - 1;
+    }
+    let count = 0;
+    if (start < n && start > 0 && __buffer_get(bytes, start - 1) == 32) {
+        let i = start;
+        while (i < n) {
+            count = count * 10 + (__buffer_get(bytes, i) - 48);
+            i = i + 1;
+        }
+    }
+    __free_bytes(bytes);
+    return count;
+}
