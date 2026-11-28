@@ -93,5 +93,7 @@ jobs:
           PGTEST_URL: postgres://dryad@127.0.0.1:5432/dryad_test
           PGTEST_SSL_URL: postgres://dryad@localhost:5432/dryad_test
           PGTEST_SSL_ROOTCERT: ${{ runner.temp }}/pgssl/ca.crt
+          # The same server has SSL on (previous step).
+          PGTEST_SERVER_SSL: "on"
           PGPASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: scripts/test.sh

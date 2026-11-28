@@ -207,16 +207,36 @@ function test_errors_and_disposal() {
     ]);
 }
 
+// What sslmode=require against PGTEST_URL returns. PGTEST_SERVER_SSL=on says
+// that server has SSL turned on (CI uses one server for every test), so the
+// connection succeeds. Otherwise it must be refused, in one of two ways
+// depending on whether this Dryad build has TLS. Returning the message to
+// expect, instead of comparing to a boolean, makes a failure show what was
+// actually returned.
+function _expectedRequireError(actual) {
+    if (__getenv("PGTEST_SERVER_SSL") == "on") {
+        return null;
+    }
+    let noTls = "sslmode=require needs a Dryad build with TLS support";
+    if (actual == noTls) {
+        return noTls;
+    }
+    return "The PostgreSQL server does not accept SSL connections (sslmode=require)";
+}
+
 function test_connection_errors() {
     let wrongDb = Data_Open(url() + "_nope");
     let wrongPassword = Data_Open(_withPassword(url(), "wrong"));
     let noServer = Data_Open("postgres://dryad@127.0.0.1:1/x");
-    let noSsl = Data_Open(url() + "?sslmode=require");
+    let require = Data_Open(url() + "?sslmode=require");
+    if (require[0] != null) {
+        require[0].dispose();
+    }
     return all([
         ["unknown database", wrongDb[1], "database \"dryad_test_nope\" does not exist (SQLSTATE 3D000)"],
         ["wrong password", wrongPassword[1], "password authentication failed for user \"dryad\" (SQLSTATE 28P01)"],
         ["no server", __string_starts_with(noServer[1], "Cannot connect to PostgreSQL at 127.0.0.1:1"), true],
-        ["server without SSL", noSsl[1] == "The PostgreSQL server does not accept SSL connections (sslmode=require)" || noSsl[1] == "sslmode=require needs a Dryad build with TLS support", true]
+        ["sslmode=require", require[1], _expectedRequireError(require[1])]
     ]);
 }
 
